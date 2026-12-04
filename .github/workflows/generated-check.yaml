@@ -1,0 +1,59 @@
+name: generated-check
+
+on:
+  workflow_call:
+    inputs:
+      implementation_ref:
+        description: Full release-workflows commit SHA; must match the caller's workflow pin.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Validate implementation pin
+        env:
+          IMPLEMENTATION_REF: ${{ inputs.implementation_ref }}
+        run: |
+          set -euo pipefail
+          [[ "${IMPLEMENTATION_REF}" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Check out operator source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          path: operator
+
+      - name: Check out pinned generation implementation
+        uses: actions/checkout@v7
+        with:
+          repository: 3scale-sre/release-workflows
+          ref: ${{ inputs.implementation_ref }}
+          persist-credentials: false
+          path: release-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
+
+      - name: Verify generated sources
+        id: generated
+        run: |
+          python3 release-tools/scripts/generated_check.py \
+            --source operator \
+            --patch "${RUNNER_TEMP}/generated-source/repair.patch"
+
+      - name: Upload generated-source repair patch
+        if: ${{ always() && steps.generated.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-source-repair
+          path: ${{ runner.temp }}/generated-source/repair.patch
+          if-no-files-found: ignore

@@ -1,8 +1,8 @@
 # Release workflows
 
-Shared release orchestration for 3scale SRE repositories. The initial workflow is
-`operator-release.yaml`, used by `marin3r` and `saas-operator`. Image-only release
-workflows are not implemented here.
+Shared release orchestration and generated-source checks for 3scale SRE
+repositories. `operator-release.yaml` and `generated-check.yaml` are used by
+`marin3r` and `saas-operator`. Image-only release workflows are not implemented here.
 
 ## Operator contract
 
@@ -135,7 +135,8 @@ reservation is displayed alongside the next requested version.
 
 The publisher supplies `VERSION` and `CHANNEL=alpha|stable` to every stage:
 
-- `release-prepare`: generate and verify the explicitly allocated version.
+- `release-prepare`: run `verify-generated` at the development identity, then
+  generate and verify the explicitly allocated release version.
 - `release-check`: unit and e2e gates for the generated release.
 - `release-operator-build`, `release-operator-push`.
 - `release-bundle`: regenerate with `IMG=<operator>@sha256:...`; stable metadata
@@ -145,6 +146,66 @@ The publisher supplies `VERSION` and `CHANNEL=alpha|stable` to every stage:
 - `release-catalog-build`, `release-catalog-push`.
 
 The shared publisher, not a consumer target, advances `catalog:latest`.
+
+## Required generated-source check
+
+Consumers call
+`3scale-sre/release-workflows/.github/workflows/generated-check.yaml@<commit>`
+from a job named `generated`, with the **same full 40-character commit SHA** in
+the required `implementation_ref` input. The reusable job is named `check`, so
+configure the consumer's required PR check as `generated / check` after confirming
+that context in its first run. Run the caller on every `pull_request` to the
+protected branch, without path filters or actor exclusions, including Dependabot
+PRs. The shared repository must be public.
+
+This workflow requests only `contents: read`, accepts no secrets, and needs no
+robot or registry credentials. The caller must allow `contents: read` and must
+not pass `secrets: inherit`. It uses the normal `pull_request` checkout (including
+the PR merge revision), not `pull_request_target`; both the consumer under
+`operator/` and the SHA-pinned helper under `release-tools/` are checked out with
+`persist-credentials: false`. Go is selected from the consumer's `go.mod`.
+
+The consumer owns these local Make targets; neither target fetches shared
+workflow code at Make runtime:
+
+- `update-generated` deterministically regenerates **all tracked source-derived
+  outputs** at the fixed development identity `VERSION=0.0.0-dev`, regardless of
+  a caller's version override. This includes generated Go, vendored code when
+  applicable, embedded assets and tracked manifests. Do not generate bundle,
+  catalog or release-only version substitutions in this target.
+- `verify-generated` runs `update-generated`, then fails for tracked differences
+  from `HEAD` (including staged changes) or new nonignored untracked generated
+  files. Ignored build/tool caches are not generated-source changes. Keep this
+  target usable directly from a local checkout.
+
+The shared helper runs `make verify-generated`. A failed generator or verifier
+remains a failed job, even when it leaves no changes or repair artifact creation
+succeeds. It also rejects a nonempty final diff if the consumer target accidentally
+returns success. After generation, including failure, it constructs a binary
+`repair.patch` against `HEAD` using a temporary Git index. Tracked edits,
+deletions and nonignored new files are included; the real index is not modified
+by patch construction.
+
+On failure, download the **generated-source-repair** artifact from the Actions
+run and extract `repair.patch`. In a clean checkout of the checked revision:
+
+```sh
+git apply /path/to/repair.patch
+make update-generated
+```
+
+Review and commit the resulting source changes, then run `make verify-generated`
+from the clean committed checkout. A generation failure can leave only a partial
+repair (or an empty patch); fix the underlying error and rerun generation rather
+than treating artifact availability as a successful check. For local regeneration
+without downloading an artifact, run `make update-generated`, commit the results,
+then run `make verify-generated`.
+
+Dependabot maintains module files and vendored Go dependencies, not project-specific
+generators. A dependency PR that changes generated output needs a reviewed repair
+commit; this check never pushes one automatically. Include `[dependabot skip]` in
+that commit's message if Dependabot should be allowed to overwrite it on a later
+update, then regenerate again after that update.
 
 ## Initial rollout
 
@@ -173,4 +234,6 @@ outside the publication lock.
 Run `python3 -m unittest discover -s tests -v`. The suite uses local Git remotes
 and isolated registry fixtures to exercise publication order, exact source
 reservation, immutable image recovery, channel/version transitions and errors.
+It also applies generated-source repair patches to real Git checkouts, covering
+binary/new/deleted files, staged changes, index preservation and failed generators.
 No live registry credentials or Kubernetes cluster are required.
