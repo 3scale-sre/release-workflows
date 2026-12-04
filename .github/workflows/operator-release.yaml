@@ -1,0 +1,123 @@
+name: operator-release
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: Operator package (marin3r or saas-operator).
+        required: true
+        type: string
+      mode:
+        description: alpha, stable-patch or stable-minor.
+        required: true
+        type: string
+      implementation_ref:
+        description: Full release-workflows commit SHA; must match the caller's workflow pin.
+        required: true
+        type: string
+      version_override:
+        description: Optional exact stable X.Y.Z version.
+        default: ""
+        type: string
+      dry_run:
+        description: Resolve the next version without changing Git or the registry.
+        default: false
+        type: boolean
+    secrets:
+      BUMP_TOKEN:
+        required: true
+      REGISTRY_USER:
+        required: true
+      REGISTRY_PASSWORD:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # The lock covers version allocation, images, tags AND catalog:latest. In
+    # particular, a new alpha must not replace a pending human stable request.
+    concurrency:
+      group: release-pipeline
+      cancel-in-progress: false
+      queue: max
+    env:
+      GH_TOKEN: ${{ secrets.BUMP_TOKEN }}
+      REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+      REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+      PACKAGE: ${{ inputs.package }}
+      MODE: ${{ inputs.mode }}
+      IMPLEMENTATION_REF: ${{ inputs.implementation_ref }}
+      VERSION_OVERRIDE: ${{ inputs.version_override }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Validate caller and implementation pin
+        run: |
+          set -euo pipefail
+          case "${PACKAGE}" in
+            marin3r|saas-operator) ;;
+            *) echo 'Unsupported operator package' >&2; exit 1 ;;
+          esac
+          test "${GITHUB_REPOSITORY}" = "3scale-sre/${PACKAGE}"
+          test "${GITHUB_REF}" = refs/heads/main
+          [[ "${IMPLEMENTATION_REF}" =~ ^[0-9a-f]{40}$ ]]
+
+      - name: Check out operator source
+        uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.BUMP_TOKEN }}
+          ref: main
+          fetch-depth: 0
+          path: operator
+
+      - name: Check out pinned release implementation
+        uses: actions/checkout@v7
+        with:
+          repository: 3scale-sre/release-workflows
+          ref: ${{ inputs.implementation_ref }}
+          persist-credentials: false
+          path: release-tools
+
+      - name: Set up Go
+        if: ${{ !inputs.dry_run }}
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: operator/go.mod
+          cache-dependency-path: operator/go.sum
+
+      - name: Enable ARM64 catalog builds
+        if: ${{ !inputs.dry_run }}
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Install catalog publication tool
+        if: ${{ !inputs.dry_run }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+
+      - name: Log in to Quay
+        if: ${{ !inputs.dry_run }}
+        uses: redhat-actions/podman-login@v1
+        with:
+          registry: quay.io
+          username: ${{ secrets.REGISTRY_USER }}
+          password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      - name: Publish or resume the operator release
+        run: |
+          set -euo pipefail
+          args=(
+            --source "${GITHUB_WORKSPACE}/operator"
+            --state-dir "${GITHUB_WORKSPACE}/catalog-state"
+            --package "${PACKAGE}"
+            --mode "${MODE}"
+            --request-id "${GITHUB_RUN_ID}"
+            --version-override "${VERSION_OVERRIDE}"
+          )
+          if [ "${DRY_RUN}" = true ]; then args+=(--dry-run); fi
+          python3 release-tools/scripts/operator_release.py "${args[@]}"

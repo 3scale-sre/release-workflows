@@ -1,0 +1,151 @@
+# Release workflows
+
+Shared release orchestration for 3scale SRE repositories. The initial workflow is
+`operator-release.yaml`, used by `marin3r` and `saas-operator`. Image-only release
+workflows are not implemented here.
+
+## Operator contract
+
+The consumer keeps thin merged-PR and manual-dispatch workflows. Call
+`3scale-sre/release-workflows/.github/workflows/operator-release.yaml@<commit>`
+with the same full commit SHA in `implementation_ref`; that input checks out the
+helper scripts from the pinned implementation, not from either repository's
+moving `main` branch.
+
+Inputs:
+
+| Input | Meaning |
+| --- | --- |
+| `package` | `marin3r` or `saas-operator` |
+| `mode` | `alpha`, `stable-patch`, or `stable-minor` |
+| `implementation_ref` | Same full commit SHA as the reusable workflow reference |
+| `version_override` | Optional exact stable `X.Y.Z`; never accepted for alpha |
+| `dry_run` | Inspect the next version and unfinished release without publishing |
+
+Pass `BUMP_TOKEN`, `REGISTRY_USER`, and `REGISTRY_PASSWORD` explicitly.
+`BUMP_TOKEN` must authenticate as `3scale-robot`; commits and pushes are unsigned
+and use HTTPS. The default `GITHUB_TOKEN` is not the robot identity.
+
+The shared repository must be **public** for public consumer repositories to call
+its reusable workflow. This repository does not need the consumers' secrets
+configured locally; secrets are passed by the caller for that job.
+
+### State and publication
+
+Each consumer has its own protected `catalog` branch. It starts as a snapshot of
+`main` containing the complete historical catalog. After migration, `main` owns
+source, the catalog Dockerfile, and repository-specific Make targets; `catalog`
+owns generated source snapshots, the accumulated catalog and `release-state.json`.
+No generated release pull requests or independent catalog-push workflows remain.
+
+One per-consumer job lock covers the entire publication. `queue: max` preserves
+pending human stable requests rather than allowing later alpha requests to
+replace them. Checkout/version resolution happens after acquiring the lock.
+Queued alpha events build current `main`; duplicate events for the same source
+coalesce without dropping the newest source revision.
+
+Publication proceeds through durable checkpoints:
+
+1. Reserve a previously unused version and exact source commit on `catalog`.
+2. Generate the release source/bundle and run the consumer's unit and e2e checks.
+3. Build and push the immutable versioned operator image.
+4. Generate the bundle with the operator **digest**, validate, then push it.
+5. Render the bundle **digest** into the accumulated catalog and validate it.
+6. Build and push the immutable versioned catalog image.
+7. Tag the generated release snapshot and publish a GitHub prerelease (alpha) or
+   stable release. Stable also gets `api/vX.Y.Z`.
+8. Copy the catalog by digest to `:latest`, verify the pointer, and mark the
+   release published.
+
+The only mutable registry tag in this flow is `catalog:latest`. Existing versioned
+images are never rebuilt or overwritten. A failed registry/API request fails the
+job; it is not interpreted as an absent artifact or a completed release. Legacy
+unmerged releases may have orphan images, so alpha allocation also skips versions
+already occupied in the registry.
+
+The release tag targets the generated snapshot on `catalog`, **not** a later
+merge commit on `main`. Release metadata and GitHub release notes record the exact
+main source commit and published image digests. Stable is a new versioned build
+from pinned main source, not a claim of digest-identical promotion from staging.
+Stable bundles enter both the alpha and stable catalog channels. Existing OLM
+subscriptions continue to install alpha automatically in staging and require
+manual InstallPlan approval in production.
+
+### Recovery
+
+Re-run the failed caller job. An unfinished reservation with published artifacts
+is resumed with the same source and version, even if main has advanced. Each image
+already present under that reservation is reused; recorded digests must match.
+Source/bundle snapshots are persisted before publication, so a restart never
+replaces an artifact with newly generated content.
+
+A different queued request first finishes the pending release, then publishes its
+own source/mode as needed. A failed alpha with **no published images** can instead
+be superseded automatically by corrected main. Its version remains consumed and
+the abandonment reason is committed to catalog history. Stable intent is never
+automatically abandoned. Re-running a completed workflow request is a no-op.
+
+For a permanent source failure after image publication, use the reviewed helper
+from a clean consumer checkout with the robot's credentials and no publisher
+running:
+
+```sh
+python3 /path/to/release-workflows/scripts/operator_release.py \
+  --source \"$PWD\" --state-dir ../catalog-recovery \
+  --package marin3r --mode alpha --request-id recovery \
+  --abandon-version 0.13.6-alpha.5 \
+  --abandon-reason 'Approved recovery: reserved source fails bundle generation'
+```
+
+Set `GITHUB_REPOSITORY` to the consumer and `GH_TOKEN` to the robot credential;
+registry credentials are required for private image checks. Substitute the exact
+pending version/package. The operation restores the previous catalog graph and
+records a terminal `abandoned` state without deleting artifacts or reusing the
+version. It refuses to abandon a version with a Git/API tag or a catalog already
+exposed through latest. Trigger the corrected source release afterward.
+A mismatched tag/digest is an integrity error, not permission to overwrite.
+
+`dry_run` does not publish or advance the branch. If a release is unfinished, its
+reservation is displayed alongside the next requested version.
+
+### Consumer Make stages
+
+The publisher supplies `VERSION` and `CHANNEL=alpha|stable` to every stage:
+
+- `release-prepare`: generate and verify the explicitly allocated version.
+- `release-check`: unit and e2e gates for the generated release.
+- `release-operator-build`, `release-operator-push`.
+- `release-bundle`: regenerate with `IMG=<operator>@sha256:...`; stable metadata
+  includes both `alpha,stable` channels.
+- `release-bundle-validate`, `release-bundle-build`, `release-bundle-push`.
+- `release-catalog`: append `BUNDLE_IMGS=<bundle>@sha256:...` and validate.
+- `release-catalog-build`, `release-catalog-push`.
+
+The shared publisher, not a consumer target, advances `catalog:latest`.
+
+## Initial rollout
+
+1. Publish and verify the shared implementation; make this repository public
+   before any public consumer calls it.
+2. Quiesce legacy operator release publishers, including open generated release
+   PRs and queued/running publication jobs. Do not merge unrelated source changes
+   between catalog bootstrap and consumer cutover.
+3. Merge **and apply** the platform change creating both `catalog` branches.
+   Verify their historical graphs are present and only `3scale-robot` can push;
+   disallow force pushes and deletion. Do not require PRs or Tide checks there.
+4. Merge one consumer migration, pinned to a verified shared commit. Its merge
+   must automatically produce an alpha visible through the staging subscription.
+   Exercise failure recovery and perform a stable dispatch only when an actual
+   stable release is authorized.
+5. Activate the second consumer after that canary succeeds.
+
+Do not apply the branch bootstrap after removing catalog sources from main. Do
+not add a separate catalog-branch push publisher: it would create another writer
+outside the publication lock.
+
+## Verification
+
+Run `python3 -m unittest discover -s tests -v`. The suite uses local Git remotes
+and isolated registry fixtures to exercise publication order, exact source
+reservation, immutable image recovery, channel/version transitions and errors.
+No live registry credentials or Kubernetes cluster are required.
