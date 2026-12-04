@@ -1,6 +1,8 @@
 """Offline release recovery tests using real Git repositories and Make stages."""
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -34,6 +36,7 @@ build.mkdir(exist_ok=True)
 package = "marin3r"
 # Real consumer generators locate source via the process PWD, not just cwd.
 source_payload = (Path(os.environ["PWD"]) / "payload.txt").read_text()
+dockerfile = "FROM scratch\nLABEL release.version=" + json.dumps(version) + "\n# " + source_payload
 
 def image(role):
     suffix = "" if role == "operator" else "-" + role
@@ -41,15 +44,19 @@ def image(role):
 
 if stage == "release-prepare":
     Path("release-version").write_text(version + "\n")
+    Path("bundle.Dockerfile").write_text(dockerfile)
 elif stage == "release-check":
     assert Path("release-version").read_text().strip() == version
     assert source_payload.strip()
 elif stage == "release-bundle":
     assert "@sha256:" in operator
-    Path("bundle.json").write_text(json.dumps({"version": version, "operator": operator,
-                                               "source": source_payload}))
+    Path("bundle.Dockerfile").write_text(dockerfile)
+    directory = Path("bundle")
+    directory.mkdir(exist_ok=True)
+    (directory / "bundle.json").write_text(json.dumps({"version": version, "operator": operator,
+                                                     "source": source_payload}))
 elif stage == "release-bundle-validate":
-    content = json.loads(Path("bundle.json").read_text())
+    content = json.loads(Path("bundle/bundle.json").read_text())
     assert content["version"] == version
     assert "@sha256:" in content["operator"]
 elif stage == "release-catalog":
@@ -69,7 +76,8 @@ elif stage.endswith("-build"):
     content = {"role": role, "version": version, "channel": channel,
                "source": source_payload}
     if role == "bundle":
-        content["bundle"] = json.loads(Path("bundle.json").read_text())
+        assert Path("bundle.Dockerfile").read_text() == dockerfile
+        content["bundle"] = json.loads(Path("bundle/bundle.json").read_text())
     if role == "catalog":
         content["graph"] = json.loads((Path("catalog") / package / "graph.json").read_text())
     (build / (role + ".json")).write_text(json.dumps(content, sort_keys=True))
@@ -133,9 +141,10 @@ class ArtifactRegistry:
 class OfflinePublisher(Publisher):
     """Replace only GitHub publication and expose crash injection at checkpoints."""
 
-    def __init__(self, *args, fail_phase=None, **kwargs):
+    def __init__(self, *args, fail_phase=None, fail_after_phase=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.fail_phase = fail_phase
+        self.fail_after_phase = fail_after_phase
         self.environment["FIXTURE_REGISTRY"] = str(self.registry.directory)
         self.environment["GIT_CONFIG_GLOBAL"] = os.devnull
         self.environment["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -144,7 +153,10 @@ class OfflinePublisher(Publisher):
     def checkpoint(self, record, phase):
         if phase == self.fail_phase:
             raise InjectedCrash("interrupted before " + phase + " checkpoint")
-        return super().checkpoint(record, phase)
+        commit = super().checkpoint(record, phase)
+        if phase == self.fail_after_phase:
+            raise InjectedCrash("interrupted after " + phase + " checkpoint")
+        return commit
 
     def publish_release(self, record):
         tag = "v" + record["version"]
@@ -234,11 +246,10 @@ class ReleaseTests(unittest.TestCase):
             + shlex.quote(sys.executable)
             + " fixture.py $@ '$(VERSION)' '$(CHANNEL)' '$(IMG)' '$(BUNDLE_IMGS)'\n")
         (self.author / "fixture.py").write_text(FIXTURE_PROGRAM)
-        (self.author / ".gitignore").write_text(".fixture-build/\n")
+        (self.author / ".gitignore").write_text(".fixture-build/\n/bundle/\n/bundle.Dockerfile\n")
         (self.author / "payload.txt").write_text("first source\n")
         self.git(self.author, "add", ".")
         self.git(self.author, "commit", "-m", "initial consumer main")
-        self.original_main = self.git(self.author, "rev-parse", "HEAD")
         self.git(self.author, "push", "origin", "main")
         self.git(self.author, "checkout", "-b", "catalog")
         catalog = self.author / "catalog" / "marin3r"
@@ -247,11 +258,24 @@ class ReleaseTests(unittest.TestCase):
             "version": "1.4.0", "channel": "stable", "bundle": "quay.io/legacy/bundle@sha256:" + "0" * 64,
         }]}))
         (catalog / "objects" / "marin3r.v1.4.0.clusterserviceversion.yaml").write_text("{}\n")
+        bundle = self.author / "bundle"
+        bundle.mkdir()
+        (bundle / "bundle.json").write_text(json.dumps({
+            "version": "1.4.0", "operator": "quay.io/legacy/operator@sha256:" + "0" * 64,
+            "source": "legacy source\n",
+        }))
         self.git(self.author, "add", "catalog")
+        self.git(self.author, "add", "--force", "bundle")
         self.git(self.author, "commit", "-m", "bootstrap protected catalog")
         self.bootstrap = self.git(self.author, "rev-parse", "HEAD")
         self.git(self.author, "push", "origin", "catalog")
         self.git(self.author, "checkout", "main")
+        makefile = self.author / "Makefile"
+        makefile.write_text(makefile.read_text().replace("VERSION ?= 1.4.0", "VERSION ?= 0.0.0-dev"))
+        self.git(self.author, "add", "Makefile")
+        self.git(self.author, "commit", "-m", "use development identity on main")
+        self.original_main = self.git(self.author, "rev-parse", "HEAD")
+        self.git(self.author, "push", "origin", "main")
 
     def git(self, cwd, *arguments):
         environment = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
@@ -270,13 +294,13 @@ class ReleaseTests(unittest.TestCase):
     def state(self):
         return json.loads(self.remote_file("release-state.json"))
 
-    def publisher(self, request="request-1", mode="alpha", override="", fail_phase=None):
+    def publisher(self, request="request-1", mode="alpha", override="", fail_phase=None, fail_after_phase=None):
         self.sequence += 1
         source = self.root / ("runner-" + str(self.sequence))
-        self.git(self.root, "clone", str(self.remote), str(source))
+        self.git(self.root, "clone", "--no-local", str(self.remote), str(source))
         return OfflinePublisher(source, self.root / ("state-" + str(self.sequence)),
                                 "marin3r", mode, request, override=override,
-                                registry=self.registry, fail_phase=fail_phase)
+                                registry=self.registry, fail_phase=fail_phase, fail_after_phase=fail_after_phase)
 
     def advance_main(self, text="second source\n"):
         (self.author / "payload.txt").write_text(text)
@@ -300,7 +324,10 @@ class ReleaseTests(unittest.TestCase):
             image = self.image(version, role)
             self.assertEqual(self.registry.digest(image), record["digests"][role])
             self.assertEqual(self.registry.content(image)["source"], expected_source)
+            self.assertEqual(self.registry.content(image)["version"], version)
         bundle = self.registry.content(self.image(version, "bundle"))["bundle"]
+        self.assertEqual(bundle["version"], version)
+        self.assertEqual(bundle["source"], expected_source)
         self.assertEqual(bundle["operator"],
                          "quay.io/3scale-sre/marin3r@" + record["digests"]["operator"])
         graph = self.registry.content(self.image(version, "catalog"))["graph"]
@@ -312,10 +339,25 @@ class ReleaseTests(unittest.TestCase):
         snapshot = record["snapshot"]
         self.assertEqual(json.loads(self.remote_file("catalog/marin3r/graph.json", snapshot)), graph)
         self.assertEqual(self.remote_file("payload.txt", snapshot), expected_source.strip())
+        self.assertEqual(self.remote_file("release-version", snapshot), version)
+        self.assertEqual(json.loads(self.remote_file("bundle/bundle.json", snapshot)), bundle)
+        self.assertIn('LABEL release.version="' + version + '"',
+                      self.remote_file("bundle.Dockerfile", snapshot))
+        self.assertIn(expected_source.strip(), self.remote_file("bundle.Dockerfile", snapshot))
+        self.assertNotEqual(snapshot, self.remote_git("rev-parse", "catalog"))
         self.assertEqual(self.remote_git("rev-parse", "refs/tags/v" + version), snapshot)
         self.remote_git("merge-base", "--is-ancestor", record["source"], snapshot)
         self.remote_git("merge-base", "--is-ancestor", snapshot, "catalog")
         self.assertEqual(self.registry.github_releases["v" + version]["snapshot"], snapshot)
+        self.assert_artifact_tree()
+
+    def assert_artifact_tree(self):
+        names = set(self.remote_git("ls-tree", "--name-only", "catalog").splitlines())
+        self.assertEqual(names, {"catalog", "bundle", "release-state.json"})
+
+    def prune_remote(self):
+        self.remote_git("reflog", "expire", "--expire=now", "--all")
+        self.remote_git("gc", "--prune=now")
 
     def test_alpha_publication_advances_catalog_not_main_and_pins_digests(self):
         publisher = self.publisher()
@@ -337,6 +379,9 @@ class ReleaseTests(unittest.TestCase):
         self.assert_published_contents(record, "first source\n")
         self.assertEqual(self.remote_git("rev-parse", "main"), self.original_main)
         self.assertEqual(self.remote_git("ls-tree", "--name-only", "main", "catalog"), "")
+        self.assertEqual(self.remote_git("ls-tree", "--name-only", "main", "bundle", "bundle.Dockerfile"), "")
+        self.assertIn("VERSION ?= 0.0.0-dev", self.remote_file("Makefile", "main"))
+        self.assertEqual(self.state()["baseline"], "1.4.0")
         self.assertEqual(self.remote_git("tag", "--list", "api/*"), "")
         self.remote_git("merge-base", "--is-ancestor", self.bootstrap, "catalog")
         graph = json.loads(self.remote_file("catalog/marin3r/graph.json"))
@@ -345,6 +390,134 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(observed, self.registry.promotions)
         self.assertEqual(self.registry.digest("quay.io/3scale-sre/marin3r-catalog:latest"),
                          record["digests"]["catalog"])
+
+    def test_dry_run_uses_catalog_baseline_without_mutating_branches_or_artifacts(self):
+        branches = self.remote_git("show-ref", "--heads")
+        tags = self.remote_git("tag", "--list")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.publisher().run(dry_run=True)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["version"], "1.4.1-alpha.1")
+        self.assertEqual(plan["source"], self.original_main)
+        self.assertEqual(plan["pending"], [])
+        self.assertEqual(self.remote_git("show-ref", "--heads"), branches)
+        self.assertEqual(self.remote_git("tag", "--list"), tags)
+        self.assertEqual(self.events(), [])
+        self.assertEqual(self.registry.promotions, [])
+        self.assertEqual(self.remote_git("ls-tree", "--name-only", "catalog", "release-state.json"), "")
+
+    def test_dry_run_preserves_pending_reservation_even_after_main_advances(self):
+        with self.assertRaises(InjectedCrash):
+            self.publisher(fail_phase="prepared").run()
+        pending = self.state()["releases"][0]
+        self.advance_main()
+        branches = self.remote_git("show-ref", "--heads")
+        events = self.events()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.publisher().run(dry_run=True)
+        self.assertEqual(self.state()["releases"], [pending])
+        self.assertEqual(self.remote_git("show-ref", "--heads"), branches)
+        self.assertEqual(self.events(), events)
+        self.assertEqual(self.registry.promotions, [])
+
+    def test_bootstrap_without_recoverable_release_version_fails_without_mutation(self):
+        for defect in ("missing-makefile", "missing-version", "development-version"):
+            with self.subTest(defect=defect):
+                fixture = ReleaseTests(methodName="runTest")
+                fixture.setUp()
+                try:
+                    fixture.git(fixture.author, "checkout", "catalog")
+                    makefile = fixture.author / "Makefile"
+                    if defect == "missing-makefile":
+                        makefile.unlink()
+                    elif defect == "missing-version":
+                        makefile.write_text("all:\n\t@true\n")
+                    else:
+                        makefile.write_text(makefile.read_text().replace("1.4.0", "0.0.0-dev"))
+                    fixture.git(fixture.author, "add", "-A")
+                    fixture.git(fixture.author, "commit", "-m", "unrecoverable bootstrap version")
+                    fixture.git(fixture.author, "push", "origin", "catalog")
+                    branches = fixture.remote_git("show-ref", "--heads")
+                    with fixture.assertRaises((RuntimeError, ValueError)):
+                        fixture.publisher().run()
+                    fixture.assertEqual(fixture.remote_git("show-ref", "--heads"), branches)
+                    fixture.assertEqual(fixture.remote_git("tag", "--list"), "")
+                    fixture.assertEqual(fixture.events(), [])
+                    fixture.assertEqual(fixture.registry.promotions, [])
+                finally:
+                    fixture.doCleanups()
+
+    def test_fresh_clone_resumes_every_checkpoint_after_gc_and_newer_development_main(self):
+        phases = ("reserved", "prepared", "operator", "bundle-prepared",
+                  "bundle", "catalog-ready", "catalog", "published")
+        interruptions = [("after", phase) for phase in phases]
+        interruptions += [("before", phase) for phase in phases[1:]]
+        for timing, phase in interruptions:
+            with self.subTest(timing=timing, phase=phase):
+                fixture = ReleaseTests(methodName="runTest")
+                fixture.setUp()
+                try:
+                    fixture.assert_checkpoint_recovery(timing, phase, phases)
+                finally:
+                    fixture.doCleanups()
+
+    def assert_checkpoint_recovery(self, timing, phase, phases):
+        # Stable requests retain their reserved source even before the first image;
+        # alpha's deliberate pre-publication supersession has separate coverage.
+        options = {"fail_after_phase" if timing == "after" else "fail_phase": phase}
+        with self.assertRaises(InjectedCrash):
+            self.publisher(mode="stable-patch", **options).run()
+        pending = self.state()["releases"][0]
+        expected_phase = phase if timing == "after" else phases[phases.index(phase) - 1]
+        self.assertEqual(pending["phase"], expected_phase)
+        self.assertEqual(pending["version"], "1.4.1")
+        self.assertEqual(pending["source"], self.original_main)
+        self.assert_artifact_tree()
+        worktree = pending["worktree"]
+        self.remote_git("merge-base", "--is-ancestor", worktree, "catalog")
+        self.assertEqual(self.remote_file("payload.txt", worktree), "first source")
+        if expected_phase != "reserved":
+            self.assertEqual(self.remote_file("release-version", worktree), pending["version"])
+            self.assertIn('LABEL release.version="' + pending["version"] + '"',
+                          self.remote_file("bundle.Dockerfile", worktree))
+        if phases.index(expected_phase) >= phases.index("bundle-prepared"):
+            bundle = json.loads(self.remote_file("bundle/bundle.json", worktree))
+            self.assertEqual(bundle["version"], pending["version"])
+            self.assertEqual(bundle["source"], "first source\n")
+            self.assertEqual(bundle["operator"],
+                             "quay.io/3scale-sre/marin3r@" + pending["digests"]["operator"])
+        immutable = {self.image(pending["version"], role): self.registry.artifact(self.image(pending["version"], role))
+                     for role in ("operator", "bundle", "catalog")
+                     if self.registry.digest(self.image(pending["version"], role)) is not None}
+        refs = set(self.remote_git("for-each-ref", "--format=%(refname)").splitlines())
+        self.assertLessEqual(refs, {"refs/heads/main", "refs/heads/catalog",
+                                    "refs/tags/v1.4.1", "refs/tags/api/v1.4.1"})
+        newer = self.advance_main("newer development source\n")
+        self.prune_remote()
+        resumed = self.publisher(mode="stable-patch")
+        # --no-local cloning cannot borrow objects from an old runner; only the
+        # remote's surviving branch/tag graph makes this snapshot available.
+        self.assertEqual(resumed.git("show", worktree + ":payload.txt"), "first source")
+        resumed.git("merge-base", "--is-ancestor", worktree, "origin/catalog")
+        resumed.run()
+        record, = self.state()["releases"]
+        self.assertEqual(record["source"], self.original_main)
+        self.assertEqual(record["version"], pending["version"])
+        self.assert_published_contents(record, "first source\n")
+        self.assertEqual(self.remote_git("rev-parse", "main"), newer)
+        self.assertEqual(self.remote_git("ls-tree", "--name-only", "main", "bundle", "bundle.Dockerfile"), "")
+        for image, artifact in immutable.items():
+            self.assertEqual(self.registry.artifact(image), artifact)
+        for role in ("operator", "bundle", "catalog"):
+            pushes = [event for event in self.events()
+                      if event == {"stage": "release-" + role + "-push", "version": record["version"]}]
+            self.assertEqual(len(pushes), 1)
+        for stage, interrupted_phase in (("prepare", "prepared"), ("bundle", "bundle-prepared"),
+                                         ("catalog", "catalog-ready")):
+            attempts = [event for event in self.events()
+                        if event == {"stage": "release-" + stage, "version": record["version"]}]
+            self.assertEqual(len(attempts), 2 if timing == "before" and phase == interrupted_phase else 1)
 
     def test_stable_release_uses_version_and_api_tags_on_release_snapshot(self):
         self.publisher(mode="stable-patch").run()
@@ -554,6 +727,7 @@ class ReleaseTests(unittest.TestCase):
         self.publisher().run()
         first = self.state()["releases"][0]
         first_graph = json.loads(self.remote_file("catalog/marin3r/graph.json"))
+        first_bundle = self.remote_file("bundle/bundle.json")
         first_head = self.remote_git("rev-parse", "catalog")
         self.advance_main()
         with self.assertRaises(InjectedCrash):
@@ -581,6 +755,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(history[1]["phase"], "abandoned")
         self.assertEqual(history[1]["abandon_reason"], reason)
         self.assertEqual(json.loads(self.remote_file("catalog/marin3r/graph.json")), first_graph)
+        self.assertEqual(self.remote_file("bundle/bundle.json"), first_bundle)
+        self.assert_artifact_tree()
         self.assertEqual(self.remote_git("ls-tree", "-r", "--name-only", "catalog",
                                        "catalog/marin3r/objects/marin3r.v1.4.1-alpha.2.clusterserviceversion.yaml"), "")
         self.assertEqual(self.registry.digest("quay.io/3scale-sre/marin3r-catalog:latest"),

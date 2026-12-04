@@ -52,7 +52,7 @@ class Publisher:
         self.registry = registry or Registry()
         self.environment = dict(os.environ, GIT_AUTHOR_NAME="3scale-robot", GIT_AUTHOR_EMAIL="3scale-operations@redhat.com",
                                 GIT_COMMITTER_NAME="3scale-robot", GIT_COMMITTER_EMAIL="3scale-operations@redhat.com")
-        self.state = {"schema": 1, "releases": []}
+        self.state = {"schema": 2, "releases": []}
         self.head = ""
 
     def command(self, *args, capture=False, cwd=None, input=None):
@@ -77,10 +77,20 @@ class Publisher:
         path = self.state_dir / "release-state.json"
         if path.exists():
             self.state = json.loads(path.read_text())
-            if self.state.get("schema") != 1:
+            if self.state.get("schema") != 2:
                 raise ValueError("unsupported catalog release-state schema")
         if not (self.state_dir / "catalog" / self.package).is_dir():
             raise RuntimeError("catalog branch has no initial catalog; apply the platform bootstrap before migration")
+        if not path.exists():
+            initial_makefile = self.state_dir / "Makefile"
+            if not initial_makefile.is_file():
+                raise RuntimeError("initial catalog branch has no release VERSION")
+            makefile = initial_makefile.read_text()
+            match = re.search(r"^VERSION\s*\?=\s*(\S+)", makefile, re.MULTILINE)
+            if not match:
+                raise RuntimeError("initial catalog branch has no release VERSION")
+            version_key(match.group(1))
+            self.state["baseline"] = match.group(1)
 
     def image(self, record, role):
         suffix = "" if role == "operator" else f"-{role}"
@@ -89,11 +99,7 @@ class Publisher:
     def current_version(self):
         if self.state["releases"]:
             return self.state["releases"][-1]["version"]
-        makefile = (self.state_dir / "Makefile").read_text()
-        match = re.search(r"^VERSION\s*\?=\s*(\S+)", makefile, re.MULTILINE)
-        if not match:
-            raise RuntimeError("initial catalog branch has no Makefile VERSION")
-        return match.group(1)
+        return self.state["baseline"]
 
     def occupied(self, version):
         tags = self.git("tag", "--list", f"v{version}", f"api/v{version}")
@@ -113,40 +119,68 @@ class Publisher:
             version = next_version(version, "alpha")
         return version
 
-    def checkpoint(self, record, phase):
-        record["phase"] = phase
-        (self.source / "release-state.json").write_text(json.dumps(self.state, indent=2) + "\n")
-        self.git("add", "-A", capture=False)
-        tree = self.git("write-tree")
-        parents = ["-p", self.head]
-        # The catalog history retains the exact main source revision as a parent.
-        # Avoid a redundant parent when resuming an existing reservation.
-        # A non-ancestor source becomes the second parent of the release snapshot.
-        return self._commit_checkpoint(record, phase, tree, parents)
+    @staticmethod
+    def copy_artifacts(origin, destination):
+        for name in ("catalog", "bundle"):
+            target = destination / name
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+            if (origin / name).exists():
+                shutil.copytree(origin / name, target, symlinks=True)
 
-    def _commit_checkpoint(self, record, phase, tree, parents):
-        result = subprocess.run(["git", "merge-base", "--is-ancestor", record["source"], self.head],
+    def checkpoint(self, record, phase):
+        self.git("add", "-A", capture=False)
+        # Development branches ignore generated outputs. Release snapshots must
+        # retain them, including the exact prepared bundle needed after a crash.
+        for name in ("catalog", "bundle", "bundle.Dockerfile"):
+            if (self.source / name).exists():
+                self.git("add", "--force", "--", name, capture=False)
+        tree = self.git("write-tree")
+        snapshot = self.git("rev-parse", "HEAD")
+        if tree != self.git("rev-parse", "HEAD^{tree}"):
+            snapshot = self.git("commit-tree", tree, "-p", snapshot,
+                                input=f"release source: v{record['version']} ({phase})\n")
+            self.git("reset", "--hard", snapshot, capture=False)
+        record["worktree"] = snapshot
+        record["phase"] = phase
+        if phase == "catalog":
+            record["snapshot"] = snapshot
+
+        # Keep the protected branch's checkout artifact-only. Source snapshots
+        # remain separate commits, reachable through checkpoint merge parents.
+        for child in self.state_dir.iterdir():
+            if child.name in (".git", "catalog", "bundle", "release-state.json"):
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        self.copy_artifacts(self.source, self.state_dir)
+        (self.state_dir / "release-state.json").write_text(json.dumps(self.state, indent=2) + "\n")
+        self.git("add", "-A", cwd=self.state_dir, capture=False)
+        state_tree = self.git("write-tree", cwd=self.state_dir)
+        parents = ["-p", self.head]
+        result = subprocess.run(["git", "merge-base", "--is-ancestor", snapshot, self.head],
                                 cwd=self.source, env=self.environment)
         if result.returncode == 1:
-            parents += ["-p", record["source"]]
+            parents += ["-p", snapshot]
         elif result.returncode != 0:
-            raise RuntimeError("cannot determine catalog source ancestry")
-        commit = self.git("commit-tree", tree, *parents, input=f"release: {record['channel']} v{record['version']} ({phase})\n")
+            raise RuntimeError("cannot determine release snapshot ancestry")
+        commit = self.git("commit-tree", state_tree, *parents,
+                          input=f"release: {record['channel']} v{record['version']} ({phase})\n")
         self.git("push", "origin", f"{commit}:refs/heads/catalog", capture=False)
         self.head = commit
         self.git("update-ref", "refs/remotes/origin/catalog", commit, capture=False)
-        self.git("reset", "--hard", commit, capture=False)
         self.git("reset", "--hard", commit, cwd=self.state_dir, capture=False)
         return commit
 
     def reserve(self, source, version):
         self.git("checkout", "--detach", source, capture=False)
-        catalog = self.source / "catalog"
-        if catalog.exists():
-            shutil.rmtree(catalog)
-        shutil.copytree(self.state_dir / "catalog", catalog)
+        self.copy_artifacts(self.state_dir, self.source)
         # Dockerfiles are source-owned after migration, not generated catalog state.
-        (catalog / f"{self.package}.Dockerfile").unlink(missing_ok=True)
+        (self.source / "catalog" / f"{self.package}.Dockerfile").unlink(missing_ok=True)
         record = {"version": version, "channel": "alpha" if self.mode == "alpha" else "stable",
                   "source": source, "request": self.request_id, "phase": "reserved", "digests": {},
                   "catalog_base": self.head}
@@ -199,7 +233,7 @@ class Publisher:
                      "--prerelease" if record["channel"] == "alpha" else "--latest")
 
     def execute(self, record):
-        self.git("checkout", "--detach", self.head, capture=False)
+        self.git("checkout", "--detach", record["worktree"], capture=False)
         if not self.at_least(record, "prepared"):
             self.make("release-prepare", record)
             self.make("release-check", record)
@@ -219,7 +253,6 @@ class Publisher:
             self.checkpoint(record, "catalog-ready")
         self.publish_image(record, "catalog")
         if not self.at_least(record, "catalog"):
-            record["snapshot"] = self.head
             self.checkpoint(record, "catalog")
         self.publish_release(record)
         self.registry.promote(self.image(record, "catalog"), record["digests"]["catalog"])
@@ -236,8 +269,12 @@ class Publisher:
         latest = self.image(record, "catalog").rsplit(":", 1)[0] + ":latest"
         if catalog_digest and self.registry.digest(latest) == catalog_digest:
             raise RuntimeError("cannot abandon a catalog already exposed through latest")
-        self.git("checkout", "--detach", self.head, capture=False)
+        self.git("checkout", "--detach", record["worktree"], capture=False)
         self.git("restore", "--source", record["catalog_base"], "--staged", "--worktree", "--", "catalog", capture=False)
+        if self.git("ls-tree", "--name-only", record["catalog_base"], "--", "bundle"):
+            self.git("restore", "--source", record["catalog_base"], "--staged", "--worktree", "--", "bundle", capture=False)
+        elif (self.source / "bundle").exists():
+            shutil.rmtree(self.source / "bundle")
         record["abandon_reason"] = reason
         self.checkpoint(record, "abandoned")
         print(f"Abandoned v{record['version']}: {reason}", flush=True)

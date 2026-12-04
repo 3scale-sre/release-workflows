@@ -32,10 +32,32 @@ configured locally; secrets are passed by the caller for that job.
 
 ### State and publication
 
-Each consumer has its own protected `catalog` branch. It starts as a snapshot of
-`main` containing the complete historical catalog. After migration, `main` owns
-source, the catalog Dockerfile, and repository-specific Make targets; `catalog`
-owns generated source snapshots, the accumulated catalog and `release-state.json`.
+Each consumer has its own protected `catalog` branch. Terraform initially copies
+`main` to preserve the historical graph. The first publisher checkpoint cleans
+that branch's checkout using a normal fast-forward commit; it does not rewrite
+history, require a force push, or discard catalog entries.
+
+The ownership boundary is:
+
+| Location | Contents |
+| --- | --- |
+| `main` | Handwritten source, CRDs, generation templates, Make targets and the catalog Dockerfile; development `VERSION=0.0.0-dev` and matching checked-in Go defaults |
+| `catalog` branch checkout | Only `catalog/`, generated `bundle/`, and `release-state.json` |
+| Generated source snapshot commits | Pinned main source plus release-specific generated code, bundle/Dockerfile and catalog; retained for restart and immutable release/API tags |
+
+Generated `bundle/`, `bundle.Dockerfile` and restored `catalog/` are ignored build
+outputs on main, not stale checked-in release artifacts. The publisher explicitly
+includes those outputs in generated source snapshots.
+
+Source and catalog state use separate worktrees. Every state checkpoint retains
+its generated source snapshot as a commit parent, so fresh clones and garbage
+collection cannot lose an unfinished release. The snapshot is reachable from the
+catalog history but is **not** the catalog branch's checked-out tree. Metadata
+records both the resumable `worktree` snapshot and final tagged `snapshot`.
+
+Before removing the bootstrap checkout's source files, the publisher records its
+last released Makefile VERSION as the metadata `baseline`. Allocation then uses
+that baseline and the release ledger, never main's development version.
 No generated release pull requests or independent catalog-push workflows remain.
 
 One per-consumer job lock covers the entire publication. `queue: max` preserves
@@ -63,10 +85,11 @@ job; it is not interpreted as an absent artifact or a completed release. Legacy
 unmerged releases may have orphan images, so alpha allocation also skips versions
 already occupied in the registry.
 
-The release tag targets the generated snapshot on `catalog`, **not** a later
-merge commit on `main`. Release metadata and GitHub release notes record the exact
-main source commit and published image digests. Stable is a new versioned build
-from pinned main source, not a claim of digest-identical promotion from staging.
+The release tag targets the separate generated source snapshot, **not** the
+artifact-only catalog branch tip or a later merge commit on `main`. Release
+metadata and GitHub release notes record the exact main source commit and image digests.
+Stable is a new versioned build from pinned main source, not a claim of
+digest-identical promotion from staging.
 Stable bundles enter both the alpha and stable catalog channels. Existing OLM
 subscriptions continue to install alpha automatically in staging and require
 manual InstallPlan approval in production.
@@ -91,7 +114,7 @@ running:
 
 ```sh
 python3 /path/to/release-workflows/scripts/operator_release.py \
-  --source \"$PWD\" --state-dir ../catalog-recovery \
+  --source "$PWD" --state-dir ../catalog-recovery \
   --package marin3r --mode alpha --request-id recovery \
   --abandon-version 0.13.6-alpha.5 \
   --abandon-reason 'Approved recovery: reserved source fails bundle generation'
@@ -100,7 +123,7 @@ python3 /path/to/release-workflows/scripts/operator_release.py \
 Set `GITHUB_REPOSITORY` to the consumer and `GH_TOKEN` to the robot credential;
 registry credentials are required for private image checks. Substitute the exact
 pending version/package. The operation restores the previous catalog graph and
-records a terminal `abandoned` state without deleting artifacts or reusing the
+bundle and records a terminal `abandoned` state without deleting artifacts or reusing the
 version. It refuses to abandon a version with a Git/API tag or a catalog already
 exposed through latest. Trigger the corrected source release afterward.
 A mismatched tag/digest is an integrity error, not permission to overwrite.
@@ -133,8 +156,10 @@ The shared publisher, not a consumer target, advances `catalog:latest`.
 3. Merge **and apply** the platform change creating both `catalog` branches.
    Verify their historical graphs are present and only `3scale-robot` can push;
    disallow force pushes and deletion. Do not require PRs or Tide checks there.
-4. Merge one consumer migration, pinned to a verified shared commit. Its merge
-   must automatically produce an alpha visible through the staging subscription.
+4. If alpha workflows were disabled during bootstrap, re-enable the canary's
+   alpha workflow immediately before merging its pinned consumer migration,
+   with no unrelated source merges in between. The merge must produce an alpha
+   visible through the staging subscription and an artifact-only catalog checkout.
    Exercise failure recovery and perform a stable dispatch only when an actual
    stable release is authorized.
 5. Activate the second consumer after that canary succeeds.
