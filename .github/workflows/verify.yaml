@@ -19,3 +19,18 @@ jobs:
           python-version: '3.12'
       - name: Exercise publication and recovery behavior
         run: python3 -m unittest discover -s tests -v
+
+  image-publication:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-docker-action@v5
+        with:
+          daemon-config: |
+            {"features":{"containerd-snapshotter":true}}
+      - uses: docker/setup-buildx-action@v3
+      - name: Exercise checked artifacts and partial publication retry
+        env:
+          SMOKE_SCRATCH: ${{ runner.temp }}/image-publication-smoke
+        run: python3 tests/smoke_image_release.py --scratch "${SMOKE_SCRATCH}"

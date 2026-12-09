@@ -1,0 +1,139 @@
+name: base-image-bump
+
+on:
+  workflow_call:
+    inputs:
+      implementation_ref:
+        description: Full release-workflows SHA, identical to the caller's uses pin.
+        required: true
+        type: string
+      recipe:
+        description: Repository-relative version 1 image recipe.
+        required: true
+        type: string
+      update:
+        description: Exact reviewed update ID from the recipe.
+        required: true
+        type: string
+      base_branch:
+        description: Same-repository branch receiving the generated pin PR.
+        default: main
+        type: string
+      dry_run:
+        description: Discover and report without branch, commit, PR, or label writes.
+        default: false
+        type: boolean
+    secrets:
+      BUMP_TOKEN:
+        description: The 3scale-robot credential, not GITHUB_TOKEN.
+        required: true
+      BASE_PULL_CONFIG:
+        description: Optional Docker config JSON with separately scoped registry read credentials.
+        required: false
+    outputs:
+      status:
+        value: ${{ jobs.bump.outputs.status }}
+      changed:
+        value: ${{ jobs.bump.outputs.changed }}
+      pr_number:
+        value: ${{ jobs.bump.outputs.pr_number }}
+      pr_url:
+        value: ${{ jobs.bump.outputs.pr_url }}
+
+permissions:
+  contents: read
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Serialize base changes even when different update entries share a pin file.
+    concurrency:
+      group: base-image-bump
+      cancel-in-progress: false
+      queue: max
+    outputs:
+      status: ${{ steps.bump.outputs.status }}
+      changed: ${{ steps.bump.outputs.changed }}
+      pr_number: ${{ steps.bump.outputs.pr_number }}
+      pr_url: ${{ steps.bump.outputs.pr_url }}
+    env:
+      IMPLEMENTATION_REF: ${{ inputs.implementation_ref }}
+      RECIPE: ${{ inputs.recipe }}
+      UPDATE: ${{ inputs.update }}
+      BASE_BRANCH: ${{ inputs.base_branch }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      GIT_AUTHOR_NAME: 3scale-robot
+      GIT_AUTHOR_EMAIL: 3scale-operations@redhat.com
+      GIT_COMMITTER_NAME: 3scale-robot
+      GIT_COMMITTER_EMAIL: 3scale-operations@redhat.com
+    steps:
+      - name: Validate trusted branch and event
+        run: |
+          set -euo pipefail
+          printf 'REGISTRY_AUTH_FILE=%s/base-image-bump-auth.json\n' "${RUNNER_TEMP}" >> "${GITHUB_ENV}"
+          test "${GITHUB_REF}" = "refs/heads/${BASE_BRANCH}"
+          [[ "${IMPLEMENTATION_REF}" =~ ^[0-9a-f]{40}$ ]]
+          case "${GITHUB_EVENT_NAME}" in
+            schedule|workflow_dispatch) ;;
+            *) echo 'Base bumps require a schedule or explicit dispatch' >&2; exit 1 ;;
+          esac
+      - name: Check out target source
+        uses: actions/checkout@v7
+        with:
+          token: ${{ secrets.BUMP_TOKEN }}
+          ref: ${{ inputs.base_branch }}
+          fetch-depth: 0
+          path: source
+      - name: Check out pinned implementation
+        uses: actions/checkout@v7
+        with:
+          repository: 3scale-sre/release-workflows
+          ref: ${{ inputs.implementation_ref }}
+          persist-credentials: false
+          path: release-tools
+      - name: Verify the robot credential
+        env:
+          GH_TOKEN: ${{ secrets.BUMP_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh api user --jq .login)" = 3scale-robot
+      - name: Install selector tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo jq
+      - name: Configure registry read credentials
+        env:
+          BASE_PULL_CONFIG: ${{ secrets.BASE_PULL_CONFIG }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          contents = json.loads(os.environ.get('BASE_PULL_CONFIG') or '{"auths":{}}')
+          if not isinstance(contents, dict):
+              raise ValueError('BASE_PULL_CONFIG must be a Docker config object')
+          descriptor = os.open(os.environ['REGISTRY_AUTH_FILE'], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(descriptor, 'w') as stream:
+              json.dump(contents, stream)
+          PY
+      - name: Reconcile base pins and their PRs
+        id: bump
+        env:
+          GH_TOKEN: ${{ secrets.BUMP_TOKEN }}
+        run: |
+          set -euo pipefail
+          args=(
+            --source "${GITHUB_WORKSPACE}/source" --recipe "${RECIPE}"
+            --update "${UPDATE}" --base-branch "${BASE_BRANCH}"
+            --implementation-ref "${IMPLEMENTATION_REF}"
+            --repository "${GITHUB_REPOSITORY}"
+            --output "${RUNNER_TEMP}/base-image-bump.json"
+          )
+          if [ "${DRY_RUN}" = true ]; then args+=(--dry-run); fi
+          python3 release-tools/scripts/base_image_bump.py "${args[@]}"
+      - name: Remove temporary registry credentials
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          pathlib.Path(os.environ['REGISTRY_AUTH_FILE']).unlink(missing_ok=True)
+          PY

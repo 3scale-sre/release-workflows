@@ -1,0 +1,182 @@
+name: image-release
+
+on:
+  workflow_call:
+    inputs:
+      implementation_ref:
+        description: Full release-workflows SHA, identical to the caller's uses pin.
+        required: true
+        type: string
+      recipe:
+        description: Repository-relative version 1 image recipe.
+        required: true
+        type: string
+      source_sha:
+        description: Exact main source SHA from the caller event, never moving main.
+        required: true
+        type: string
+      change_base_sha:
+        description: Push event before SHA; omitted only for an explicit dispatch.
+        default: ''
+        type: string
+      force_rebuild:
+        description: Publish a new candidate on an explicit main-bound dispatch.
+        default: false
+        type: boolean
+      dry_run:
+        description: Inspect inputs and existing candidates without building or publishing.
+        default: false
+        type: boolean
+    secrets:
+      REGISTRY_USER:
+        required: true
+      REGISTRY_PASSWORD:
+        required: true
+      BASE_PULL_CONFIG:
+        description: Optional Docker config JSON with separately scoped base-read credentials.
+        required: false
+    outputs:
+      status:
+        description: unchanged, planned, or published.
+        value: ${{ jobs.publish.outputs.status }}
+      images_json:
+        description: Complete image identities; never a successful partial set.
+        value: ${{ jobs.publish.outputs.images_json }}
+      source_sha:
+        value: ${{ inputs.source_sha }}
+      build_id:
+        value: ${{ github.run_number }}
+      publication_complete:
+        description: True only after verifying every required published output.
+        value: ${{ jobs.publish.outputs.publication_complete }}
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # One publisher per caller repository owns this candidate namespace.
+    concurrency:
+      group: image-release
+      cancel-in-progress: false
+      queue: max
+    outputs:
+      status: ${{ steps.release.outputs.status || steps.inputs.outputs.status }}
+      images_json: ${{ steps.release.outputs.images_json || '[]' }}
+      publication_complete: ${{ steps.release.outputs.publication_complete || 'false' }}
+    env:
+      IMPLEMENTATION_REF: ${{ inputs.implementation_ref }}
+      RECIPE: ${{ inputs.recipe }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      CHANGE_BASE_SHA: ${{ inputs.change_base_sha }}
+      FORCE_REBUILD: ${{ inputs.force_rebuild }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Validate trusted main event
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          printf 'DOCKER_CONFIG=%s/image-release-docker\n' "${RUNNER_TEMP}" >> "${GITHUB_ENV}"
+          test "${GITHUB_REF}" = refs/heads/main
+          test "${SOURCE_SHA}" = "${GITHUB_SHA}"
+          [[ "${SOURCE_SHA}" =~ ^[0-9a-f]{40}$ ]]
+          [[ "${IMPLEMENTATION_REF}" =~ ^[0-9a-f]{40}$ ]]
+          case "${GITHUB_EVENT_NAME}" in
+            push)
+              test "${FORCE_REBUILD}" = false
+              test "${CHANGE_BASE_SHA}" = "${EVENT_BEFORE}"
+              ;;
+            workflow_dispatch) ;;
+            *) echo 'Image publication requires a main push or explicit dispatch' >&2; exit 1 ;;
+          esac
+      - name: Check out exact source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+      - name: Check out pinned implementation
+        uses: actions/checkout@v7
+        with:
+          repository: 3scale-sre/release-workflows
+          ref: ${{ inputs.implementation_ref }}
+          persist-credentials: false
+          path: release-tools
+      - name: Check relevant source inputs without credentials
+        id: inputs
+        run: |
+          set -euo pipefail
+          args=(
+            --source "${GITHUB_WORKSPACE}/source" --recipe "${RECIPE}"
+            --source-sha "${SOURCE_SHA}" --change-base-sha "${CHANGE_BASE_SHA}"
+            --implementation-ref "${IMPLEMENTATION_REF}"
+            --build-number "${GITHUB_RUN_NUMBER}" --run-id "${GITHUB_RUN_ID}"
+            --check-inputs
+          )
+          if [ "${FORCE_REBUILD}" = true ]; then args+=(--force-rebuild); fi
+          python3 release-tools/scripts/image_release.py "${args[@]}"
+      - name: Enable the multi-platform image store
+        if: steps.inputs.outputs.status != 'unchanged' && !inputs.dry_run
+        uses: docker/setup-docker-action@v5
+        with:
+          daemon-config: |
+            {"features":{"containerd-snapshotter":true}}
+      - name: Enable cross-architecture execution
+        if: steps.inputs.outputs.status != 'unchanged' && !inputs.dry_run
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Buildx
+        if: steps.inputs.outputs.status != 'unchanged' && !inputs.dry_run
+        uses: docker/setup-buildx-action@v3
+      - name: Configure scoped build and publication credentials
+        if: steps.inputs.outputs.status != 'unchanged' && !inputs.dry_run
+        env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+          BASE_PULL_CONFIG: ${{ secrets.BASE_PULL_CONFIG }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          sys.path.insert(0, 'release-tools/scripts')
+          from image_recipe import load_recipe
+          config = pathlib.Path(os.environ['DOCKER_CONFIG'])
+          config.mkdir(mode=0o700, parents=True, exist_ok=True)
+          contents = json.loads(os.environ.get('BASE_PULL_CONFIG') or '{"auths":{}}')
+          if not isinstance(contents, dict):
+              raise ValueError('BASE_PULL_CONFIG must be a Docker config object')
+          descriptor = os.open(config / 'config.json', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+          with os.fdopen(descriptor, 'w') as stream:
+              json.dump(contents, stream)
+          recipe = load_recipe('source', os.environ['RECIPE'])
+          for host in sorted({image['repository'].split('/', 1)[0] for image in recipe['images']}):
+              subprocess.run(['docker', 'login', host, '--username', os.environ['REGISTRY_USER'],
+                              '--password-stdin'], input=os.environ['REGISTRY_PASSWORD'], text=True, check=True)
+          PY
+      - name: Publish or resume the complete candidate
+        id: release
+        if: steps.inputs.outputs.status != 'unchanged'
+        env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          args=(
+            --source "${GITHUB_WORKSPACE}/source" --recipe "${RECIPE}"
+            --source-sha "${SOURCE_SHA}" --change-base-sha "${CHANGE_BASE_SHA}"
+            --implementation-ref "${IMPLEMENTATION_REF}"
+            --build-number "${GITHUB_RUN_NUMBER}" --run-id "${GITHUB_RUN_ID}"
+            --output "${RUNNER_TEMP}/image-release.json"
+          )
+          if [ "${FORCE_REBUILD}" = true ]; then args+=(--force-rebuild); fi
+          if [ "${DRY_RUN}" = true ]; then args+=(--dry-run); fi
+          python3 release-tools/scripts/image_release.py "${args[@]}"
+      - name: Remove temporary registry credentials
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          (pathlib.Path(os.environ['DOCKER_CONFIG']) / 'config.json').unlink(missing_ok=True)
+          PY

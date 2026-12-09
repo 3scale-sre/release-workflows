@@ -1,8 +1,219 @@
 # Release workflows
 
-Shared release orchestration and generated-source checks for 3scale SRE
-repositories. `operator-release.yaml` and `generated-check.yaml` are used by
-`marin3r` and `saas-operator`. Image-only release workflows are not implemented here.
+Shared image publication, base-image bump, operator release, and generated-source
+checks for 3scale SRE repositories. The image workflows do not deploy workloads;
+the existing operator/catalog lane remains separate.
+
+## Image-only contract
+
+`image-release.yaml` publishes immutable image candidates. `base-image-bump.yaml`
+proposes source-recipe input updates. Consumers retain their Dockerfiles, local
+build/test targets, capability-specific checks, and small pin adapters. Neither
+workflow accepts a deployment environment or creates a GitOps promotion PR.
+
+Call each reusable workflow at a full 40-character commit SHA and pass that exact
+SHA as `implementation_ref`. Helpers are checked out separately at that SHA.
+The workflow validates the input's SHA format, not equality with the caller's
+`uses:` reference; maintain both pins together during reviewed caller updates.
+Do not fetch a moving helper script or copy shared scripts into consumers.
+The shared repository must be public for public consumers.
+
+### Recipe
+
+Keep one version 1 JSON recipe in the producer repository. Its common envelope is:
+
+| Field | Contract |
+| --- | --- |
+| `schema_version` | Integer `1` |
+| `producer` | Stable lowercase token; one publisher workflow owns its candidate namespace |
+| `source_paths` | Nonempty list of actual build-input files/directories or POSIX globs |
+| `images` | Required output list for publication; an image has the fields below |
+| `updates` | Base-update entries, selected by exact `id` |
+
+Literal source directories include descendants. In globs, `*` matches one path
+segment and `**` matches recursively. Include application code, compiler/module
+locks, base-pin files, `.github/workflows` **publication caller**, and build/check
+adapters. Do not select every repository file if deployment pins live beside the
+producer. Recipe bytes, Dockerfiles, context `.dockerignore`, and
+Dockerfile-specific ignore files are automatic inputs.
+
+Each image declares:
+
+| Field | Contract |
+| --- | --- |
+| `variant` | Unique lowercase token, such as `apicast` or `soyuz-ci` |
+| `repository` | Full registry/repository; autossl is `quay.io/3scale/autossl`, not an inferred organization namespace |
+| `context`, `dockerfile`, optional `target` | Repository-relative build inputs and optional production stage |
+| `platforms` | Explicit Linux platform list |
+| `build_args` | String build arguments |
+| `base_inputs` | Build-argument-name to full digest-pinned image reference; cannot overlap `build_args` |
+| `checks` | Nonempty list of command argv arrays; no implicit shell interpolation |
+| `ownership` | Nonempty `runtime_profile`, `owner`, and `update_sources` list |
+
+Record builder/runtime/donor provenance through named `base_inputs`; identify
+compiler, modules, copied binaries, and language dependency update sources in
+ownership and their source locks. Architecture support is explicit, not inferred
+from an image name. Scratch/distroless static Go runtimes do not acquire UBI
+runtime libraries or unused-library respin requirements. OS-dependent runtimes
+use their approved Red Hat profile; metadata-only bundles remain OS-less.
+Platform comparison uses containerd architecture/default-variant normalization:
+for example, `linux/arm64/v8` and `linux/arm64` denote one required platform,
+not two outputs. Aliased duplicates in a recipe are rejected.
+
+Checks run against the **loaded candidate**, once per declared platform, with
+`IMAGE_REF`, `SOURCE_SHA`, `VARIANT`, `PLATFORM`, and absolute `RECIPE_PATH`.
+Use an argv command such as a local executable or Make target. When a shell is
+necessary, declare it explicitly as `["sh", "-c", "..."]`.
+Check the production artifact's real runtime behavior; a successful Docker build
+or version print alone is not functional acceptance. Check adapters must not
+rebuild/retag the candidate or modify tracked/nonignored source files.
+Local build caches must be ignored and excluded from the Docker context.
+
+### Image workflow inputs and identity
+
+| Input | Meaning |
+| --- | --- |
+| `implementation_ref` | Same full SHA as the reusable workflow reference |
+| `recipe` | Repository-relative recipe path |
+| `source_sha` | Exact main push/dispatch event SHA |
+| `change_base_sha` | Push event `before` SHA; full comparison history must exist |
+| `force_rebuild` | Explicit main-bound dispatch only; allows an intentional respin with no comparison SHA |
+| `dry_run` | Inspect candidate state without building or publishing |
+
+Trigger on main pushes and manual dispatch, not PRs or tags. Supply
+`source_sha: ${{ github.sha }}`, `change_base_sha: ${{ github.event.before || '' }}`,
+and `force_rebuild: ${{ github.event_name == 'workflow_dispatch' }}`.
+The exact source SHA is retained after acquiring the publication lock; this
+differs deliberately from the operator lane's current-main coalescing.
+
+The workflow requests `contents: read` and accepts only explicit `REGISTRY_USER`,
+`REGISTRY_PASSWORD`, and optional `BASE_PULL_CONFIG` secrets. The latter is Docker
+config JSON for separately scoped private-base read access. Do not pass
+`BUMP_TOKEN`, AWS credentials, or `secrets: inherit` to image publication. PR checks
+remain separate, read-only workflows without these credentials.
+
+Relevant-input detection runs before registry login or Docker setup. An
+unrelated deployment-pin-only merge returns `unchanged`; a mixed merge containing
+real build inputs still publishes. Missing comparison history is an error, not
+an unchanged result. This prevents producer/consumer self-update loops without
+excluding robot-authored source updates.
+
+The canonical tag is:
+
+```text
+<variant>-ci-<caller-workflow-run-number>-<source-sha12>
+```
+
+Same-run retries retain the tag; `run_attempt` is excluded. A new dispatch gets
+a new build number. Discovery must filter one producer/variant family and order
+the numeric build number, never SHA, lexical tag order, or creation time.
+Workflow replacement/renumbering requires an explicit tag-family transition.
+Existing producers and old-tag pollers are not switched by installing this
+foundation; change each producer and its discovery contract together.
+
+The queued per-repository publication lock covers every output and uses
+[`queue: max`](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency).
+GitHub permits up to 100 pending jobs in that group and cancels overflow.
+Do not duplicate this group in the caller, and do not assign two repositories
+ownership of the same candidate namespace: the lock is not organization-wide
+or a registry-side create-if-absent operation.
+
+Before any build, the publisher inspects every expected tag. Matching source,
+producer/variant, run/build, recipe, base inputs, implementation, and runnable
+platform metadata permit reuse of the existing digest. Missing/conflicting
+provenance fails without overwrite. Registry denial/outage is not image absence.
+Missing outputs are built with Buildx into Docker's containerd image store,
+checked, then pushed from that store without a second build. QEMU enables
+foreign-platform checks in the reusable workflow. This is not a claim of native
+arm64 acceptance for a consumer.
+
+Only a fully verified output set returns `status=published` and
+`publication_complete=true`. Other successful statuses are `unchanged` and
+`planned`. Outputs also include `source_sha`, numeric `build_id`, and
+`images_json` with variant/repository/tag/digest/platforms, source/build identity,
+base inputs, and implementation SHA. Partial failures fail the job; retry reuses
+matching published outputs and repairs only the missing set. No release ledger,
+legacy aliases, GitHub Release, or mutable `latest` tag is introduced.
+
+For direct use, invoke `scripts/image_release.py --help`. `--check-inputs`
+performs only source/input validation; `--dry-run` also reads registry state.
+The checkout must be clean and at the requested SHA. Source changes during
+build/check execution fail before publication.
+
+### Base-bump recipe and adapter
+
+Each `updates` entry supplies `id`, `stream`, a typed `selector`, repository-relative
+executable `adapter`, and an exact nonempty `files` allowlist. The adapter runs
+from the fetched target base, not a potentially stale caller checkout:
+
+- `<adapter> read` emits `{"schema_version":1,"files":[...],"pins":{...}}`
+  and must not mutate source.
+- `<adapter> apply` receives `{"schema_version":1,"pins":{...}}` on stdin,
+  applies exactly those selected values, and emits the same read-result shape.
+- `files` must equal the recipe allowlist. Pin IDs are lowercase tokens; values
+  are full `registry/repository:tag@sha256:...` references. Every changed file,
+  including ignored new files in the temporary adapter worktree, must be allowed.
+- The adapter performs no GitHub API calls. Shared code owns Git and PR lifecycle.
+
+Supported selectors are deliberately finite:
+
+| `selector.type` | Configuration and selection |
+| --- | --- |
+| `product-supported-stream` | `repository`, `upstream_repo` (`owner/name`), supported `branch`, optional `pin` ID (default `base`); selects newer version/build tags only with matching upstream repository and commits contained in the supported branch, then considers a same-tag digest rebuild |
+| `ubi-pair` | Optional `builder_pin` and `runtime_pin` IDs (defaults `builder`/`runtime`); approved same-major UBI9/UBI10 `ubi`/`ubi-minimal` repositories, both on the same major.minor tag; the IDs may be identical for one common base |
+
+`update.stream` equals the supported product branch or current UBI stream tag.
+UBI resolves current-stream digest fixes independently of a held newer-minor
+proposal, choosing only streams present in both repositories. Major/profile
+migrations are reviewed source changes, not automatic selector decisions.
+Registry/GitHub uncertainty fails instead of inventing an allowed candidate.
+
+Call `base-image-bump.yaml` on a schedule or manual dispatch with
+`implementation_ref`, `recipe`, `update`, optional `base_branch` (default main),
+and optional `dry_run`. Pass explicit `BUMP_TOKEN` authenticated as `3scale-robot`,
+plus optional read-only `BASE_PULL_CONFIG`; no image-publication credentials are
+needed. The reusable workflow has `contents: read`; the robot token authorizes
+the same-repository push/PR. The source checkout retains that scoped Git
+credential only for the job. A separate queued lock serializes base updates.
+
+The recipe and adapter are loaded from freshly fetched base. A branch is stable
+per producer/update, target base branch, proposal kind, and original stream.
+Readable slugs are disambiguated by a hash of that complete identity tuple.
+Only explicitly allowed changed paths are staged, including declared ignored
+outputs; unrelated ignored caches remain untouched. Optional signing is
+available through the standalone PR helper.
+Pushes use an explicit expected-head lease. The helper ensures the PR exists
+whenever the desired branch differs from main, including after a prior successful
+push followed by an API failure. Already-desired main is a no-op, not an empty
+commit. A lease conflict fails; retry from fresh base rather than overwriting a
+competing push.
+
+PR lookup uses explicit repository/base/head identity. Existing holds and human
+labels are retained. The purpose label `automated/base-image-bump` and, for held
+proposals, `do-not-merge/hold` must already exist. Supersession uses a body marker
+hashing the full proposal identity plus robot author, repository/base, and
+purpose. Only after confirming the replacement PR are eligible older PRs closed.
+Human, held, and production-labeled PRs are excluded; branches are never deleted.
+
+Workflow outputs are `status` (`noop`, `planned`, `updated`), `changed`,
+`pr_number`, and `pr_url` for the first proposal. Direct
+`scripts/base_image_bump.py --output PATH` reports every proposal and its
+selected pins. `dry_run` discovers without branch/PR writes. The reusable
+`scripts/pull_requests.py` CLI takes explicit identities and allowed files and
+has no dependency on an Actions event; future Tekton callers can reuse it at the
+same immutable helper pin.
+
+### Consumer rollout
+
+Installing these workflows does not migrate any current producer or Tide policy.
+Keep existing required contexts until each caller's emitted context names have
+been observed; explicitly require the new relevant checks before unattended
+merging. Preserve normal source review, supported-stream gates, and human-gated
+pro-saas/OLM delivery. Validate native architecture behavior and actual consumer
+capabilities during onboarding. Do not count this foundation as a completed
+application, base-profile, or central delivery migration.
+Reconcile legacy unmarked bump PRs explicitly during each reviewed migration;
+the shared helper does not guess their stream from a broad branch prefix.
 
 ## Operator contract
 
@@ -237,3 +448,29 @@ reservation, immutable image recovery, channel/version transitions and errors.
 It also applies generated-source repair patches to real Git checkouts, covering
 binary/new/deleted files, staged changes, index preservation and failed generators.
 No live registry credentials or Kubernetes cluster are required.
+
+The image/base helpers additionally exercise partial-output retry, conflicting
+provenance, recursive input matching, paired base-stream selection, real
+bare-Git push/PR-failure recovery, lease races, holds, and scoped supersession.
+
+The `image-publication` CI job runs:
+
+```sh
+python3 tests/smoke_image_release.py --scratch "$RUNNER_TEMP/image-publication-smoke"
+```
+
+For a local feature checkout, point `--scratch` at the feature container's
+`zz-ignore/image-foundations-verification` directory. Docker must have its
+containerd image store enabled and Buildx available. This smoke builds and runs
+two amd64 candidates (including default-variant normalization), deliberately
+fails the second check, retries without replacing the first digest, verifies CLI
+outputs against the registry, rejects conflicting provenance, and proves a
+pin-only merge needs no registry access. It uses digest-pinned public test images
+and an ephemeral loopback registry, not a production image namespace. Its own
+container, image tags, and source fixtures are removed; normal downloaded layer
+and build caches remain. It does not prove native arm64 or live GitHub execution.
+
+`actionlint` 1.7.12 does not recognize GitHub's documented `concurrency.queue`
+property, including the existing operator workflow's `queue: max`. Do not remove
+the queue or replace it with default pending-run cancellation to silence that
+validator limitation.
