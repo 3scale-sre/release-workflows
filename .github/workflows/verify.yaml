@@ -17,8 +17,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Install promotion tools from the tested runtime
+        run: |
+          mkdir -p "${RUNNER_TEMP}/promotion-tools"
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --volume "${RUNNER_TEMP}/promotion-tools:/tools" --entrypoint sh \
+            quay.io/3scale-sre/soyuz:v4.5.7-ci \
+            -c 'cp "$(command -v yq)" /tools/yq; cp "$(command -v kubectl)" /tools/kubectl'
+          printf '%s\n' "${RUNNER_TEMP}/promotion-tools" >> "${GITHUB_PATH}"
       - name: Exercise publication and recovery behavior
         run: python3 -m unittest discover -s tests -v
+      - name: Exercise shared promotion execution in Soyuz
+        run: |
+          python3 tests/smoke_promotion.py \
+            --scratch "${RUNNER_TEMP}/shared-promotion-smoke" \
+            --helper-repository "${GITHUB_WORKSPACE}"
 
   image-publication:
     runs-on: ubuntu-latest

@@ -1,0 +1,179 @@
+{
+  "version": 1,
+  "targets": {
+    "preview/service": {
+      "repository": "widget-company/environment-config",
+      "base": "release/2026",
+      "branch": "promotion/preview/service",
+      "environment": "preview",
+      "component": "service",
+      "labels": [
+        "automation/images"
+      ],
+      "purpose": "automation/images",
+      "supersede": true,
+      "image_name": "registry.example/team/service",
+      "accepted_image_names": [
+        "registry.example/team/service",
+        "legacy.example/team/service"
+      ],
+      "pull_secret": null,
+      "tag_order": "none",
+      "files": [
+        {
+          "path": "environments/preview/service.yaml",
+          "kind": "structured",
+          "resource_kind": "ServiceFleet",
+          "resource_name": "web",
+          "fields": [
+            ".spec.primary.image",
+            ".spec.secondary.image"
+          ],
+          "count": 2
+        }
+      ],
+      "image_members": [
+        "name",
+        "tag",
+        "pullSecretName"
+      ],
+      "annotation_fields": {
+        "image-digest": ".metadata.annotations.\"build.example/image-digest\"",
+        "image-build-date": ".metadata.annotations.\"build.example/image-build-date\"",
+        "image-url": ".metadata.annotations.\"build.example/image-url\"",
+        "image-upstream-commit-url": ".metadata.annotations.\"build.example/image-upstream-commit-url\"",
+        "image-vcs-ref": ".metadata.annotations.\"build.example/image-vcs-ref\""
+      }
+    },
+    "preview/proxy": {
+      "repository": "widget-company/environment-config",
+      "base": "release/2026",
+      "branch": "promotion/preview/proxy",
+      "environment": "preview",
+      "component": "proxy",
+      "labels": [],
+      "purpose": null,
+      "supersede": false,
+      "image_name": "registry.example/team/proxy",
+      "accepted_image_names": [
+        "registry.example/team/proxy",
+        "legacy.example/team/proxy"
+      ],
+      "pull_secret": null,
+      "tag_order": "semver",
+      "files": [
+        {
+          "path": "environments/preview/proxy.yaml",
+          "kind": "reference",
+          "resource_kind": "ProxyFleet",
+          "resource_name": "edge",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        },
+        {
+          "path": "environments/preview/sidecars.json",
+          "kind": "reference",
+          "resource_kind": null,
+          "resource_name": null,
+          "fields": [
+            ".[] | select(.path == \"/spec/primary/image\") | .value",
+            ".[] | select(.path == \"/spec/secondary/image\") | .value"
+          ],
+          "count": 2
+        }
+      ],
+      "image_members": [],
+      "annotation_fields": {}
+    },
+    "production/service": {
+      "repository": "widget-company/environment-config",
+      "base": "release/2026",
+      "branch": "promotion/production/service",
+      "environment": "production",
+      "component": "service",
+      "labels": [
+        "automation/images"
+      ],
+      "purpose": "automation/images",
+      "supersede": true,
+      "image_name": "registry.example/team/service",
+      "accepted_image_names": [
+        "registry.example/team/service",
+        "legacy.example/team/service"
+      ],
+      "pull_secret": "registry-access",
+      "tag_order": "none",
+      "source_target": "preview/service",
+      "files": [
+        {
+          "path": "environments/production/service.yaml",
+          "kind": "structured",
+          "resource_kind": "ServiceFleet",
+          "resource_name": "web",
+          "fields": [
+            ".spec.primary.image",
+            ".spec.secondary.image"
+          ],
+          "count": 2
+        }
+      ],
+      "image_members": [
+        "name",
+        "tag",
+        "pullSecretName"
+      ],
+      "annotation_fields": {
+        "image-digest": ".metadata.annotations.\"release.example/image-digest\"",
+        "image-build-date": ".metadata.annotations.\"release.example/image-build-date\"",
+        "image-url": ".metadata.annotations.\"release.example/image-url\"",
+        "image-upstream-commit-url": ".metadata.annotations.\"release.example/image-upstream-commit-url\"",
+        "image-vcs-ref": ".metadata.annotations.\"release.example/image-vcs-ref\""
+      }
+    },
+    "production/proxy": {
+      "repository": "widget-company/environment-config",
+      "base": "release/2026",
+      "branch": "promotion/production/proxy",
+      "environment": "production",
+      "component": "proxy",
+      "labels": [],
+      "purpose": null,
+      "supersede": false,
+      "image_name": "registry.example/team/proxy",
+      "accepted_image_names": [
+        "registry.example/team/proxy",
+        "legacy.example/team/proxy"
+      ],
+      "pull_secret": "registry-access",
+      "tag_order": "semver",
+      "source_target": "preview/proxy",
+      "files": [
+        {
+          "path": "environments/production/proxy.yaml",
+          "kind": "reference",
+          "resource_kind": "ProxyFleet",
+          "resource_name": "edge",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        },
+        {
+          "path": "environments/production/sidecars.json",
+          "kind": "reference",
+          "resource_kind": null,
+          "resource_name": null,
+          "fields": [
+            ".[] | select(.path == \"/spec/primary/image\") | .value",
+            ".[] | select(.path == \"/spec/secondary/image\") | .value"
+          ],
+          "count": 2
+        }
+      ],
+      "image_members": [],
+      "annotation_fields": {}
+    }
+  }
+}

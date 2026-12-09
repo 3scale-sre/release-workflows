@@ -1,8 +1,8 @@
 # Release workflows
 
-Shared image publication, base-image bump, operator release, and generated-source
-checks for 3scale SRE repositories. The image workflows do not deploy workloads;
-the existing operator/catalog lane remains separate.
+Shared image publication, base-image bump, promotion reconciliation, operator
+release, and generated-source checks for 3scale SRE repositories. These workflows
+and scripts do not deploy workloads; the operator/catalog lane remains separate.
 
 ## Image-only contract
 
@@ -222,6 +222,71 @@ capabilities during onboarding. Do not count this foundation as a completed
 application, base-profile, or central delivery migration.
 Reconcile legacy unmarked bump PRs explicitly during each reviewed migration;
 the shared helper does not guess their stream from a broad branch prefix.
+
+## Promotion reconciliation
+
+Consumers own the live `targets.json`: repositories, base/head branches, exact
+files and selectors, accepted image names (including any legacy aliases),
+annotation selectors, ordering, source/target relationships, labels, purpose,
+and explicit `supersede` policy. This repository owns execution:
+
+- `scripts/promotion_writer.py candidate` fetches the configured fresh base and
+  changes only configured image fields and metadata.
+- `scripts/promotion_writer.py promote` snapshots the explicitly selected source
+  revision before fetching the target base, then copies only mapped image and
+  annotation values. It requires `--source-environment`; it does not infer a
+  production source or annotation namespace.
+- `scripts/promotion_pr.py` adapts mounted author/signing credentials to
+  `pull_requests.ensure_pull_request`. It owns no helper download logic.
+
+All commands require `--mapping`, `--repository-dir`, `--environment` and
+`--component`. Writers additionally require `--path-result` and
+`--updated-result`; promotion accepts `--source-revision` (default `HEAD`).
+Candidate inputs are `IMAGE_NAME` plus `IMAGE_TAG` for structured images or
+`IMAGE_REFERENCE` for a digest-pinned scalar reference. Optional metadata inputs
+are `IMAGE_DIGEST`, `IMAGE_BUILD_DATE`, `IMAGE_URL`, and
+`IMAGE_UPSTREAM_COMMIT_URL`. The complete configured path set is emitted even
+for a no-op, so the caller must still run PR reconciliation after every successful
+writer invocation.
+
+The PR adapter requires `--author-dir`, `--gpg-dir`, and `--title`. The author
+directory contains `github_personal_access_token`, `github_username`, and
+`github_email`. With `--sign true` (default), the GPG directory contains
+`gpg_signing_key_secret` (base64), `gpg_signing_key_passphrase`, and
+`gpg_signing_key_id`. Temporary signing material is outside the source checkout
+and removed afterward. `--body` defaults to `PR_BODY`; `--hold` defaults to `no`.
+Use `--sign false` only when signing is intentionally disabled by the caller.
+
+The mapping is version 1 and every target declares both `accepted_image_names`
+(including `image_name`) and boolean `supersede`. A null purpose with
+`supersede: false` preserves an unlabeled, independent human review. See
+[`tests/fixtures/promotion`](tests/fixtures/promotion) for a synthetic mapping
+covering structured, full-reference, JSON-patch, multi-file and source-promotion
+shapes. Selectors are finite literal object paths or supported JSON-patch
+selectors, not arbitrary yq programs. No repository, branch, environment,
+directory, legacy image alias, or annotation namespace is hardcoded in execution.
+
+Consumers must fetch the entire public helper checkout at a reviewed full
+40-character commit SHA, not `main`, and invoke its scripts. Keep one pin source
+for their Tasks and CI. The runtime needs Python 3.12, Git, Mike Farah yq v4,
+kubectl/Kustomize, and `gh`; signing also needs GPG. Consumers retain only
+runtime wiring, their live mapping, and integration checks against their actual
+manifests. Shared tests do not read a sibling consumer checkout.
+
+Run the behavioral suite with `python3 -m unittest discover -s tests -v`.
+The shared runtime smoke uses public Soyuz and local bare Git/fake GitHub,
+without network, cluster access, registry writes, or credentials:
+
+```sh
+python3 tests/smoke_promotion.py --scratch /path/to/throwaway/promotion-smoke
+```
+
+Its default mapping is synthetic. A consumer can provide `--mapping`, `--task`,
+`--ref-file`, `--helper-repository` and target-role options to run the same
+scenarios through every step of its actual Tekton PR Task, including the pinned
+helper checkout. Scenarios cover recovery after push/failed PR creation, exact
+multi-file Git trees, no-op main, held/labeled reviews, disabled supersession,
+and rejection of edits outside the configured paths.
 
 ## Operator contract
 

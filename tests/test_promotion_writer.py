@@ -1,0 +1,358 @@
+"""Synthetic mapped promotion behavior; requires Git, Mike Farah yq v4 and kubectl."""
+
+import argparse
+import copy
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import promotion_writer as writer
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures/promotion"
+TARGETS = writer.load_targets(FIXTURES / "targets.json")
+DOCUMENTS = {name: json.dumps(value) + "\n" for name, value in json.loads((FIXTURES / "documents.json").read_text()).items()}
+DIGEST = "sha256:" + "a" * 64
+
+
+class PromotionWriterTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.directory = Path(self.temp.name)
+        self.repo = self.directory / "repo"
+        self.repo.mkdir()
+        self.targets = copy.deepcopy(TARGETS)
+        self.mapping = self.directory / "targets.json"
+        self.mapping.write_text(json.dumps({"version": 1, "targets": self.targets}))
+        self.environment = dict(os.environ, HOME=str(self.directory), GIT_CONFIG_GLOBAL=str(self.directory / "gitconfig"),
+                                GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+        for name in tuple(self.environment):
+            if name.startswith("GIT_") and name not in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT"):
+                self.environment.pop(name)
+        self.environment.update({name: "" for name in (*writer.CANDIDATE_ANNOTATIONS.values(), "IMAGE_NAME", "IMAGE_TAG", "IMAGE_REFERENCE")})
+        self.environment_patch = patch.dict(os.environ, self.environment, clear=True)
+        self.environment_patch.start()
+        self.addCleanup(self.environment_patch.stop)
+        self.git("init", "--quiet", "-b", "release/2026")
+        self.git("config", "user.name", "Promotion fixture")
+        self.git("config", "user.email", "promotion@example.invalid")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("config", "core.hooksPath", os.devnull)
+        self.save(DOCUMENTS)
+        self.commit("Initial synthetic environments")
+        self.origin = self.directory / "origin.git"
+        self.git("init", "--quiet", "--bare", str(self.origin))
+        self.git("remote", "add", "origin", str(self.origin))
+        self.git("push", "origin", "release/2026")
+        self.git("remote", "set-url", "origin", "https://github.com/widget-company/environment-config.git")
+        self.git("config", f"url.{self.origin}.insteadOf", "https://github.com/widget-company/environment-config.git")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, text=True, check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.strip()
+
+    def commit(self, message):
+        self.git("add", ".")
+        self.git("commit", "--quiet", "-m", message)
+
+    def target(self, environment="preview", component="service"):
+        return writer.resolve_target(self.targets, environment, component)
+
+    def documents(self, target):
+        return {file["path"]: (self.repo / file["path"]).read_text() for file in target["files"]}
+
+    def save(self, documents):
+        for name, text in documents.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def candidate(self, tag="v2.0.0"):
+        return {"IMAGE_NAME": self.target()["image_name"], "IMAGE_TAG": tag, "IMAGE_DIGEST": DIGEST,
+                "IMAGE_BUILD_DATE": "2026-12-09T01:02:03Z", "IMAGE_URL": "https://example.invalid/build",
+                "IMAGE_UPSTREAM_COMMIT_URL": "https://example.invalid/commit/abc"}
+
+    def reconcile(self, component="service", *, environment="preview", action="candidate", revision="HEAD", candidate=None):
+        args = argparse.Namespace(mapping=str(self.mapping), repository_dir=str(self.repo), environment=environment,
+                                  component=component, action=action, source_environment="preview", source_revision=revision,
+                                  path_result=str(self.directory / "paths"), updated_result=str(self.directory / "updated"))
+        with patch.dict(os.environ, candidate or {}):
+            writer.reconcile(args)
+        return (self.directory / "paths").read_text().split(), (self.directory / "updated").read_text()
+
+    def test_dual_structured_blocks_preserve_environment_and_render(self):
+        target = self.target()
+        file = target["files"][0]
+        before = writer.yq_values(self.documents(target)[file["path"]], ".")[0]
+        paths, updated = self.reconcile(candidate=self.candidate())
+        self.assertEqual((paths, updated), ([file["path"]], "yes"))
+        root, images = writer.inspect_file((self.repo / file["path"]).read_text(), file)
+        self.assertEqual([image["tag"] for image in images], ["v2.0.0", "v2.0.0"])
+        self.assertTrue(all(image["name"] == target["image_name"] for image in images))
+        self.assertTrue(all("pullSecretName" not in image for image in images))
+        for field in ("replicas", "resources", "environment"):
+            self.assertEqual(root["spec"][field], before["spec"][field])
+        self.assertEqual(root["metadata"]["annotations"]["owner.example/team"], "platform")
+        self.assertEqual(root["metadata"]["annotations"]["build.example/image-digest"], DIGEST)
+        render = self.directory / "render"
+        render.mkdir()
+        resource = copy.deepcopy(before)
+        resource["spec"]["replicas"] = 37
+        (render / "resource.json").write_text(json.dumps(resource))
+        (render / "image.json").write_text((self.repo / file["path"]).read_text())
+        (render / "kustomization.yaml").write_text("resources:\n- resource.json\npatches:\n- path: image.json\n")
+        result = subprocess.run(["kubectl", "kustomize", str(render)], text=True, check=True, capture_output=True)
+        rendered = writer.yq_values(result.stdout, ".")[0]
+        self.assertEqual(rendered["spec"]["primary"]["image"]["tag"], "v2.0.0")
+        self.assertEqual(rendered["spec"]["environment"], before["spec"]["environment"])
+
+    def test_reference_updates_all_files_and_preserves_unrelated_patch(self):
+        target = self.target(component="proxy")
+        reference = target["image_name"] + "@" + DIGEST
+        paths, updated = self.reconcile("proxy", candidate={"IMAGE_REFERENCE": reference})
+        self.assertEqual(paths, [file["path"] for file in target["files"]])
+        self.assertEqual(updated, "yes")
+        values = []
+        for file in target["files"]:
+            root, selected = writer.inspect_file((self.repo / file["path"]).read_text(), file)
+            values.extend(selected)
+            if isinstance(root, list):
+                self.assertEqual(root[-1], {"op": "replace", "path": "/spec/unrelated", "value": "preserve"})
+        self.assertEqual(values, [reference] * 3)
+
+    def test_exact_registry_and_explicit_legacy_names_only(self):
+        target = self.target(component="proxy")
+        documents = self.documents(target)
+        candidate = {"IMAGE_REFERENCE": target["image_name"] + "@" + DIGEST}
+        writer.candidate_documents(target, documents, candidate)
+        for reference in ("attacker.invalid/team/proxy:v1", target["image_name"] + ".evil:v1", target["image_name"] + ":tag;touch injected"):
+            file = target["files"][0]
+            changed = dict(documents)
+            changed[file["path"]] = writer.rewrite(documents[file["path"]], [(".spec.image", reference)])
+            with self.subTest(reference=reference), self.assertRaisesRegex(ValueError, "registry identity"):
+                writer.candidate_documents(target, changed, candidate)
+        del target["accepted_image_names"][1:]
+        with self.assertRaisesRegex(ValueError, "registry identity"):
+            writer.candidate_documents(target, documents, candidate)
+
+    def test_candidate_cannot_use_legacy_or_forged_registry(self):
+        target = self.target(component="proxy")
+        for reference in (target["accepted_image_names"][1] + "@" + DIGEST, target["image_name"] + ":latest"):
+            with self.subTest(reference=reference), self.assertRaises(ValueError):
+                writer.candidate_documents(target, self.documents(target), {"IMAGE_REFERENCE": reference})
+        with self.assertRaisesRegex(ValueError, "registry identity"):
+            writer.candidate_documents(self.target(), self.documents(self.target()), {"IMAGE_NAME": "attacker.invalid/image", "IMAGE_TAG": "latest"})
+
+    def test_production_uses_source_selectors_and_preserves_target_settings(self):
+        source, target = self.target(), self.target("production")
+        snapshots = writer.candidate_documents(source, self.documents(source), self.candidate())
+        result = writer.promoted_documents(target, source, self.documents(target), snapshots)
+        file = target["files"][0]
+        root, images = writer.inspect_file(result[file["path"]], file)
+        self.assertEqual(root["spec"]["replicas"], 5)
+        self.assertEqual(root["spec"]["environment"], [{"name": "ENVIRONMENT", "value": "production"}])
+        self.assertTrue(all(image["pullSecretName"] == "registry-access" for image in images))
+        self.assertEqual(root["metadata"]["annotations"]["release.example/image-digest"], DIGEST)
+        self.assertEqual(root["metadata"]["annotations"]["release.example/image-vcs-ref"], "old")
+        self.assertNotIn("build.example/image-digest", root["metadata"]["annotations"])
+        for file in source["files"]:
+            snapshots[file["path"]] = writer.rewrite(snapshots[file["path"]], [], [source["annotation_fields"]["image-vcs-ref"]])
+        result = writer.promoted_documents(target, source, self.documents(target), snapshots)
+        root = writer.yq_values(result[target["files"][0]["path"]], ".")[0]
+        self.assertNotIn("release.example/image-vcs-ref", root["metadata"]["annotations"])
+
+    def test_structured_legacy_source_is_explicit_and_untrusted_registry_is_rejected(self):
+        source, target = self.target(), self.target("production")
+        snapshots = self.documents(source)
+        source_file = source["files"][0]
+        for field in source_file["fields"]:
+            snapshots[source_file["path"]] = writer.rewrite(
+                snapshots[source_file["path"]], [(field + ".name", source["accepted_image_names"][1])])
+        result = writer.promoted_documents(target, source, self.documents(target), snapshots)
+        _, images = writer.inspect_file(result[target["files"][0]["path"]], target["files"][0])
+        self.assertTrue(all(image["name"] == target["image_name"] for image in images))
+        snapshots[source_file["path"]] = writer.rewrite(
+            snapshots[source_file["path"]], [(source_file["fields"][0] + ".name", "attacker.invalid/other")])
+        with self.assertRaisesRegex(ValueError, "registry identity"):
+            writer.promoted_documents(target, source, self.documents(target), snapshots)
+
+
+    def test_selected_revision_is_snapshotted_before_fetching_fresh_base(self):
+        source, target = self.target(component="proxy"), self.target("production", "proxy")
+        self.git("switch", "-c", "reviewed-candidate")
+        reference = source["image_name"] + "@" + DIGEST
+        self.save(writer.candidate_documents(source, self.documents(source), {"IMAGE_REFERENCE": reference}))
+        self.commit("Selected candidate")
+        revision = self.git("rev-parse", "HEAD")
+        self.git("switch", "release/2026")
+        self.save(writer.candidate_documents(source, self.documents(source), {"IMAGE_REFERENCE": source["image_name"] + "@sha256:" + "b" * 64}))
+        path = self.repo / target["files"][0]["path"]
+        path.write_text(writer.rewrite(path.read_text(), [(".spec.replicas", 7)]))
+        self.commit("New base candidate and production setting")
+        self.git("push", "origin", "release/2026")
+        self.git("switch", "reviewed-candidate")
+        self.reconcile("proxy", environment="production", action="promote", revision=revision)
+        self.assertEqual(self.git("branch", "--show-current"), target["branch"])
+        for file in target["files"]:
+            _, values = writer.inspect_file((self.repo / file["path"]).read_text(), file)
+            self.assertTrue(all(value == reference for value in values))
+        self.assertEqual(writer.yq_values(path.read_text(), ".spec.replicas"), [7])
+
+    def test_existing_robot_branch_is_not_the_candidate_base(self):
+        target = self.target()
+        path = self.repo / target["files"][0]["path"]
+        self.git("switch", "-c", target["branch"])
+        path.write_text(writer.rewrite(path.read_text(), [(".spec.replicas", 99)]))
+        self.commit("Old proposal")
+        self.git("push", "origin", target["branch"])
+        self.git("switch", "release/2026")
+        path.write_text(writer.rewrite(path.read_text(), [(".spec.replicas", 11)]))
+        self.commit("New base settings")
+        self.git("push", "origin", "release/2026")
+        self.git("switch", target["branch"])
+        self.reconcile(candidate=self.candidate())
+        self.assertEqual(writer.yq_values(path.read_text(), ".spec.replicas"), [11])
+
+    def test_already_desired_and_missing_candidate_return_complete_allowlist(self):
+        target = self.target()
+        paths, updated = self.reconcile()
+        self.assertEqual((paths, updated), ([file["path"] for file in target["files"]], "no"))
+        self.save(writer.candidate_documents(target, self.documents(target), self.candidate()))
+        self.commit("Already desired")
+        self.git("push", "origin", "HEAD:release/2026")
+        self.assertEqual(self.reconcile(candidate=self.candidate())[1], "no")
+
+    def test_semver_order_rejects_equal_and_older_across_both_blocks(self):
+        target = self.target()
+        target["tag_order"] = "semver"
+        documents = self.documents(target)
+        for tag in ("v0.9.9", "v1.0.0"):
+            with self.subTest(tag=tag):
+                self.assertEqual(writer.candidate_documents(target, documents, self.candidate(tag)), documents)
+        self.assertNotEqual(writer.candidate_documents(target, documents, self.candidate()), documents)
+
+    def test_annotations_and_source_metadata_are_data_not_scripts(self):
+        payload = '$(touch injected); `touch injected`; " | load("/etc/passwd")'
+        candidate = self.candidate()
+        candidate["IMAGE_URL"] = payload
+        source, target = self.target(), self.target("production")
+        snapshots = writer.candidate_documents(source, self.documents(source), candidate)
+        result = writer.promoted_documents(target, source, self.documents(target), snapshots)
+        self.assertEqual(writer.yq_values(result[target["files"][0]["path"]], target["annotation_fields"]["image-url"]), [payload])
+        self.assertFalse((self.repo / "injected").exists())
+        for revision in ("HEAD; touch injected", "--output=injected"):
+            with self.subTest(revision=revision), self.assertRaises(subprocess.CalledProcessError):
+                self.reconcile(environment="production", action="promote", revision=revision)
+        self.assertFalse((self.repo / "injected").exists())
+
+    def test_unreviewed_target_production_candidate_dirty_tree_and_origin_fail(self):
+        with self.assertRaisesRegex(ValueError, "unreviewed"):
+            writer.resolve_target(self.targets, "preview", "../../other")
+        with self.assertRaisesRegex(ValueError, "human promotion"):
+            self.reconcile(environment="production", candidate=self.candidate())
+        path = self.repo / self.target()["files"][0]["path"]
+        original = path.read_text()
+        path.write_text(original + "\n")
+        with self.assertRaisesRegex(ValueError, "clean tracked"):
+            self.reconcile(candidate=self.candidate())
+        path.write_text(original)
+        self.git("remote", "set-url", "origin", "https://github.com/attacker/environment-config.git")
+        with self.assertRaisesRegex(ValueError, "origin"):
+            self.reconcile(candidate=self.candidate())
+
+    def test_malformed_shapes_and_duplicate_patch_matches_fail_closed(self):
+        target = self.target()
+        file = target["files"][0]
+        text = self.documents(target)[file["path"]]
+        for changed in (writer.rewrite(text, [], [".spec.secondary.image"]), text + "\n---\n" + text,
+                        writer.rewrite(text, [(".kind", "WrongKind")]), writer.rewrite(text, [(".metadata.name", "wrong")]),
+                        writer.rewrite(text, [(".metadata.annotations", [])])):
+            with self.subTest(text=changed), self.assertRaises(ValueError):
+                writer.inspect_file(changed, file)
+        target = self.target(component="proxy")
+        file = target["files"][1]
+        array = json.loads(self.documents(target)[file["path"]])
+        array.append(array[0])
+        with self.assertRaisesRegex(ValueError, "expected one value"):
+            writer.inspect_file(json.dumps(array), file)
+
+    def test_symlink_mapping_cannot_escape_repository(self):
+        target = self.target()
+        path = self.repo / target["files"][0]["path"]
+        original = path.read_text()
+        outside = self.directory / "outside.json"
+        outside.write_text(original)
+        path.unlink()
+        path.symlink_to(outside)
+        self.commit("Forbidden symlink")
+        self.git("push", "origin", "release/2026")
+        with self.assertRaisesRegex(ValueError, "escape|symlink"):
+            self.reconcile(candidate=self.candidate())
+        self.assertEqual(outside.read_text(), original)
+
+
+class PromotionMappingTests(unittest.TestCase):
+    def test_nonconsumer_repository_paths_and_custom_branches_are_supported(self):
+        target = writer.resolve_target(TARGETS, "preview", "service")
+        self.assertEqual(target["repository"], "widget-company/environment-config")
+        self.assertEqual(target["base"], "release/2026")
+        self.assertEqual(target["branch"], "promotion/preview/service")
+        self.assertTrue(target["files"][0]["path"].startswith("environments/"))
+
+    def test_invalid_finite_mapping_shapes(self):
+        mutations = [lambda t: t.update(repository="invalid"), lambda t: t.update(base="--upload-pack=bad"),
+                     lambda t: t.update(branch=t["base"]), lambda t: t.update(accepted_image_names=[]),
+                     lambda t: t.update(accepted_image_names=["attacker.invalid/other"]),
+                     lambda t: t.update(supersede="false"), lambda t: t.update(purpose=None, supersede=True),
+                     lambda t: t.update(tag_order="script"), lambda t: t.update(image_members=["tag"]),
+                     lambda t: t.update(labels="automatic"), lambda t: t.update(annotation_fields={}),
+                     lambda t: t["files"][0].update(count=1), lambda t: t["files"][0].update(kind="copy"),
+                     lambda t: t["files"][0].update(path="../outside"), lambda t: t["files"][0].update(path=".git/config"),
+                     lambda t: t["files"][0].update(path="/tmp/outside"), lambda t: t["files"][0].update(path="./bad"),
+                     lambda t: t["files"][0].update(path=[]), lambda t: t["files"][0].update(fields=[".spec.image | load(\"/etc/passwd\")"], count=1),
+                     lambda t: t["files"][0].update(fields=[".metadata.annotations"], count=1),
+                     lambda t: t["annotation_fields"].update({"image-url": ".spec.image"}),
+                     lambda t: t.update(files=t["files"] * 2)]
+        for mutate in mutations:
+            targets = copy.deepcopy(TARGETS)
+            mutate(targets["preview/service"])
+            with self.subTest(mutation=mutate), self.assertRaises((ValueError, subprocess.CalledProcessError)):
+                writer.resolve_target(targets, "preview", "service")
+
+    def test_production_source_mapping_is_validated(self):
+        for change in (lambda targets: targets["production/service"].update(source_target="missing/service"),
+                       lambda targets: targets["preview/service"].update(repository="other/config"),
+                       lambda targets: targets["preview/service"].update(component="wrong"),
+                       lambda targets: targets["preview/service"]["files"][0].update(count=1),
+                       lambda targets: targets["preview/service"].update(source_target="production/service")):
+            targets = copy.deepcopy(TARGETS)
+            change(targets)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                writer.resolve_target(targets, "production", "service")
+
+    def test_valid_but_incompatible_production_shape_is_rejected(self):
+        targets = copy.deepcopy(TARGETS)
+        targets["preview/service"]["files"][0].update(fields=[".spec.primary.image"], count=1)
+        with self.assertRaisesRegex(ValueError, "shape"):
+            writer.resolve_target(targets, "production", "service")
+
+    def test_mapping_schema_and_required_cli_mapping(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "mapping.json"
+            for config in ([], {"version": True, "targets": {}}, {"version": 2, "targets": {}}, {"version": 1, "targets": []}):
+                path.write_text(json.dumps(config))
+                with self.subTest(config=config), self.assertRaises(ValueError):
+                    writer.load_targets(path)
+        with patch.object(sys, "argv", ["promotion_writer.py", "candidate"]), self.assertRaises(SystemExit) as error:
+            writer.main()
+        self.assertEqual(error.exception.code, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

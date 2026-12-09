@@ -1,0 +1,189 @@
+{
+  "version": 1,
+  "targets": {
+    "preview/automatic": {
+      "repository": "example/runtime",
+      "base": "develop",
+      "branch": "promote/preview/automatic",
+      "environment": "preview",
+      "component": "automatic",
+      "labels": [
+        "automation/fixture"
+      ],
+      "purpose": "automation/fixture",
+      "supersede": true,
+      "image_name": "registry.example/runtime",
+      "accepted_image_names": [
+        "registry.example/runtime"
+      ],
+      "pull_secret": null,
+      "tag_order": "none",
+      "image_members": [],
+      "annotation_fields": {},
+      "files": [
+        {
+          "path": "pins/preview/automatic-0.yaml",
+          "kind": "reference",
+          "resource_kind": "Fixture",
+          "resource_name": "fixture-0",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        }
+      ]
+    },
+    "preview/multi": {
+      "repository": "example/runtime",
+      "base": "develop",
+      "branch": "promote/preview/multi",
+      "environment": "preview",
+      "component": "multi",
+      "labels": [
+        "automation/fixture"
+      ],
+      "purpose": "automation/fixture",
+      "supersede": true,
+      "image_name": "registry.example/runtime",
+      "accepted_image_names": [
+        "registry.example/runtime"
+      ],
+      "pull_secret": null,
+      "tag_order": "none",
+      "image_members": [],
+      "annotation_fields": {},
+      "files": [
+        {
+          "path": "pins/preview/multi-0.yaml",
+          "kind": "reference",
+          "resource_kind": "Fixture",
+          "resource_name": "fixture-0",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        },
+        {
+          "path": "pins/preview/multi-1.yaml",
+          "kind": "reference",
+          "resource_kind": "Fixture",
+          "resource_name": "fixture-1",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        },
+        {
+          "path": "pins/preview/multi-2.yaml",
+          "kind": "reference",
+          "resource_kind": "Fixture",
+          "resource_name": "fixture-2",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        },
+        {
+          "path": "pins/preview/multi-3.yaml",
+          "kind": "reference",
+          "resource_kind": "Fixture",
+          "resource_name": "fixture-3",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        }
+      ]
+    },
+    "production/multi": {
+      "repository": "example/runtime",
+      "base": "develop",
+      "branch": "promote/production/multi",
+      "environment": "production",
+      "component": "multi",
+      "labels": [],
+      "purpose": "automation/fixture",
+      "supersede": false,
+      "image_name": "registry.example/runtime",
+      "accepted_image_names": [
+        "registry.example/runtime"
+      ],
+      "pull_secret": null,
+      "tag_order": "none",
+      "image_members": [],
+      "annotation_fields": {},
+      "files": [
+        {
+          "path": "pins/production/multi-0.yaml",
+          "kind": "reference",
+          "resource_kind": "Fixture",
+          "resource_name": "fixture-0",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        },
+        {
+          "path": "pins/production/multi-1.yaml",
+          "kind": "reference",
+          "resource_kind": "Fixture",
+          "resource_name": "fixture-1",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        },
+        {
+          "path": "pins/production/multi-2.yaml",
+          "kind": "reference",
+          "resource_kind": "Fixture",
+          "resource_name": "fixture-2",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        },
+        {
+          "path": "pins/production/multi-3.yaml",
+          "kind": "reference",
+          "resource_kind": "Fixture",
+          "resource_name": "fixture-3",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        }
+      ]
+    },
+    "preview/manual": {
+      "repository": "example/runtime",
+      "base": "develop",
+      "branch": "promote/preview/manual",
+      "environment": "preview",
+      "component": "manual",
+      "labels": [],
+      "purpose": null,
+      "supersede": false,
+      "image_name": "registry.example/runtime",
+      "accepted_image_names": [
+        "registry.example/runtime"
+      ],
+      "pull_secret": null,
+      "tag_order": "none",
+      "image_members": [],
+      "annotation_fields": {},
+      "files": [
+        {
+          "path": "pins/preview/manual-0.yaml",
+          "kind": "reference",
+          "resource_kind": "Fixture",
+          "resource_name": "fixture-0",
+          "fields": [
+            ".spec.image"
+          ],
+          "count": 1
+        }
+      ]
+    }
+  }
+}

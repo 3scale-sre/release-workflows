@@ -1,0 +1,130 @@
+{
+  "environments/preview/service.yaml": {
+    "apiVersion": "apps.example/v1",
+    "kind": "ServiceFleet",
+    "metadata": {
+      "name": "web",
+      "annotations": {
+        "build.example/image-digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "build.example/image-vcs-ref": "old",
+        "owner.example/team": "platform"
+      }
+    },
+    "spec": {
+      "primary": {
+        "image": {
+          "tag": "v1.0.0"
+        }
+      },
+      "secondary": {
+        "image": {
+          "tag": "v1.0.0"
+        }
+      },
+      "replicas": 2,
+      "environment": [
+        {
+          "name": "ENVIRONMENT",
+          "value": "preview"
+        }
+      ],
+      "resources": {
+        "limits": {
+          "memory": "128Mi"
+        }
+      }
+    }
+  },
+  "environments/preview/proxy.yaml": {
+    "apiVersion": "apps.example/v1",
+    "kind": "ProxyFleet",
+    "metadata": {
+      "name": "edge"
+    },
+    "spec": {
+      "image": "legacy.example/team/proxy:v1.0",
+      "replicas": 2
+    }
+  },
+  "environments/preview/sidecars.json": [
+    {
+      "op": "replace",
+      "path": "/spec/primary/image",
+      "value": "registry.example/team/proxy:v1.0"
+    },
+    {
+      "op": "replace",
+      "path": "/spec/secondary/image",
+      "value": "registry.example/team/proxy:v1.0"
+    },
+    {
+      "op": "replace",
+      "path": "/spec/unrelated",
+      "value": "preserve"
+    }
+  ],
+  "environments/production/service.yaml": {
+    "apiVersion": "apps.example/v1",
+    "kind": "ServiceFleet",
+    "metadata": {
+      "name": "web",
+      "annotations": {
+        "release.example/image-digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "release.example/image-vcs-ref": "old",
+        "owner.example/team": "platform"
+      }
+    },
+    "spec": {
+      "primary": {
+        "image": {
+          "tag": "v1.0.0"
+        }
+      },
+      "secondary": {
+        "image": {
+          "tag": "v1.0.0"
+        }
+      },
+      "replicas": 5,
+      "environment": [
+        {
+          "name": "ENVIRONMENT",
+          "value": "production"
+        }
+      ],
+      "resources": {
+        "limits": {
+          "memory": "128Mi"
+        }
+      }
+    }
+  },
+  "environments/production/proxy.yaml": {
+    "apiVersion": "apps.example/v1",
+    "kind": "ProxyFleet",
+    "metadata": {
+      "name": "edge"
+    },
+    "spec": {
+      "image": "legacy.example/team/proxy:v1.0",
+      "replicas": 5
+    }
+  },
+  "environments/production/sidecars.json": [
+    {
+      "op": "replace",
+      "path": "/spec/primary/image",
+      "value": "registry.example/team/proxy:v1.0"
+    },
+    {
+      "op": "replace",
+      "path": "/spec/secondary/image",
+      "value": "registry.example/team/proxy:v1.0"
+    },
+    {
+      "op": "replace",
+      "path": "/spec/unrelated",
+      "value": "preserve"
+    }
+  ]
+}
