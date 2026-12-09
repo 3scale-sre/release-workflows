@@ -203,6 +203,14 @@ selected pins. `dry_run` discovers without branch/PR writes. The reusable
 has no dependency on an Actions event; future Tekton callers can reuse it at the
 same immutable helper pin.
 
+For human-reviewed promotions, call the standalone helper with
+`--no-purpose --no-supersede` (API: `purpose=None, supersede=False`).
+This adds no purpose label and never closes another review, while retaining the
+same signed/scoped Git and missing-PR recovery behavior. `--no-supersede` also
+works with an explicit `--purpose` when labeled promotion PRs must remain
+independent. Unlabeled supersession is rejected. Existing base-bump callers
+retain their purpose label and scoped supersession by default.
+
 ### Consumer rollout
 
 Installing these workflows does not migrate any current producer or Tide policy.

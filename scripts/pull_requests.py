@@ -111,7 +111,7 @@ def scoped(pull, repository, base, robot):
 
 def ensure_pull_request(source, *, repository, base, head, files, title, body,
                         robot, robot_email, purpose, stream_marker, labels=(),
-                        hold=False, sign=False, remote="origin", github=None):
+                        hold=False, sign=False, remote="origin", github=None, supersede=True):
     """Publish desired allowed files, then reconcile its PR even when no commit is needed.
 
     The checkout must represent the desired tree. Existing head content is reused when
@@ -125,8 +125,10 @@ def ensure_pull_request(source, *, repository, base, head, files, title, body,
     GitHub(repository)
     for ref in (base, head):
         git(source, "check-ref-format", "--branch", ref)
-    if head == base or not robot or not robot_email or not purpose or not stream_marker:
-        raise ValueError("explicit distinct branch and robot/purpose/stream identities required")
+    if head == base or not robot or not robot_email or not stream_marker:
+        raise ValueError("explicit distinct branch and robot/stream identities required")
+    if (purpose is not None and not purpose) or (supersede and not purpose):
+        raise ValueError("supersession requires an explicit purpose label")
     assert_allowed(source, files)
     git(source, "fetch", "--no-tags", remote, f"refs/heads/{base}")
     base_sha = git(source, "rev-parse", "FETCH_HEAD")
@@ -159,10 +161,11 @@ def ensure_pull_request(source, *, repository, base, head, files, title, body,
         raise ValueError("refusing to update a non-robot pull request")
     marker = f"<!-- image-update:{stream_marker} -->"
     body = body.rstrip() + "\n\n" + marker + "\n"
-    required_labels = set(labels) | {purpose}
+    required_labels = set(labels) | ({purpose} if purpose else set())
     if hold:
         required_labels.add("do-not-merge/hold")
-    github.ensure_labels(required_labels)
+    if required_labels:
+        github.ensure_labels(required_labels)
     if not expected or desired_tree != git(source, "rev-parse", f"{expected}^{{tree}}"):
         if desired_tree != git(source, "rev-parse", "HEAD^{tree}"):
             identity = dict(os.environ, GIT_AUTHOR_NAME=robot, GIT_AUTHOR_EMAIL=robot_email,
@@ -181,7 +184,8 @@ def ensure_pull_request(source, *, repository, base, head, files, title, body,
         pull = github.create(base, head, title, body)
     number = pull["number"]
     # Add only: human labels and hold labels are never replaced or removed.
-    github.add_labels(number, required_labels)
+    if required_labels:
+        github.add_labels(number, required_labels)
     # Confirm replacement exists before closing any older eligible proposal.
     confirmed = github.pulls(base)
     replacement = next((row for row in confirmed if row["number"] == number
@@ -191,7 +195,7 @@ def ensure_pull_request(source, *, repository, base, head, files, title, body,
         raise RuntimeError("replacement pull request could not be confirmed")
     for old in confirmed:
         old_labels = label_names(old)
-        if (old["number"] != number and scoped(old, repository, base, robot)
+        if (supersede and old["number"] != number and scoped(old, repository, base, robot)
                 and purpose in old_labels and marker in (old.get("body") or "")
                 and not held(old) and not any("prod" in value.lower() or "human" in value.lower()
                                                 for value in old_labels)):
@@ -203,14 +207,22 @@ def ensure_pull_request(source, *, repository, base, head, files, title, body,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
-    for name in ("repository", "base", "head", "title", "body", "robot", "robot-email", "purpose", "stream-marker"):
+    for name in ("repository", "base", "head", "title", "body", "robot", "robot-email", "stream-marker"):
         parser.add_argument(f"--{name}", required=True)
+    policy = parser.add_mutually_exclusive_group(required=True)
+    policy.add_argument("--purpose")
+    policy.add_argument("--no-purpose", action="store_true")
+    parser.add_argument("--no-supersede", action="store_true")
     parser.add_argument("--file", action="append", dest="files", required=True)
     parser.add_argument("--label", action="append", dest="labels", default=[])
     parser.add_argument("--hold", action="store_true")
     parser.add_argument("--sign", action="store_true")
     parser.add_argument("--remote", default="origin")
     args = vars(parser.parse_args())
+    no_purpose = args.pop("no_purpose")
+    args["supersede"] = not args.pop("no_supersede")
+    if no_purpose:
+        args["purpose"] = None
     print(json.dumps(ensure_pull_request(**args), sort_keys=True))
 
 

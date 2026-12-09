@@ -129,6 +129,34 @@ class PullRequestTests(unittest.TestCase):
         self.assertEqual(len(self.github.rows), 1)
         self.assertEqual(self.git("log", "-1", "--format=%an <%ae>"), "robot <robot@example.test>")
 
+    def test_unlabeled_manual_promotion_repairs_pr_without_closing_other_reviews(self):
+        self.github.rows.append(pull(1, "older-review", labels=[PURPOSE]))
+        self.github.available_labels.clear()
+        self.desired()
+        self.github.fail_create = True
+        with self.assertRaisesRegex(RuntimeError, "creation unavailable"):
+            self.ensure(purpose=None, supersede=False)
+        commit = self.remote_head()
+        self.github.fail_create = False
+        result = self.ensure(purpose=None, supersede=False)
+        self.assertEqual(self.remote_head(), commit)
+        self.assertEqual(len(self.github.rows), 2)
+        current = next(row for row in self.github.rows if row["number"] == result["number"])
+        self.assertEqual(current["labels"], [])
+        self.assertFalse(any(isinstance(event, tuple) for event in self.github.events))
+
+    def test_no_supersession_preserves_old_review_even_with_same_purpose(self):
+        self.github.rows.append(pull(1, "older-review", labels=[PURPOSE]))
+        self.desired()
+        self.ensure(supersede=False)
+        self.assertEqual({row["number"] for row in self.github.rows}, {1, 2})
+
+    def test_unlabeled_supersession_is_rejected_before_push(self):
+        self.desired()
+        with self.assertRaisesRegex(ValueError, "supersession"):
+            self.ensure(purpose=None)
+        self.assertEqual(self.git("ls-remote", "origin", f"refs/heads/{self.head}"), "")
+
     def test_existing_pr_updates_preserve_hold_and_human_labels(self):
         self.desired()
         self.ensure()
