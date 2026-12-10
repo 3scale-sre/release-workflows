@@ -5,6 +5,7 @@
       "repository": "widget-company/environment-config",
       "base": "release/2026",
       "branch": "promotion/preview/service",
+      "hold_marker": "environments/preview/hold.json",
       "environment": "preview",
       "component": "service",
       "labels": [

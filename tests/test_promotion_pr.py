@@ -69,6 +69,48 @@ class PromotionPRTests(unittest.TestCase):
                     adapter.publish(args)
             helper.assert_not_called()
 
+    def hold_marker(self, document="{\"reason\": \"candidate regressed\"}\n"):
+        path = self.source / "environments/preview/hold.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(document)
+        return path
+
+    def test_declared_hold_marker_blocks_publication_and_reports_reason(self):
+        self.hold_marker()
+        with patch.dict(os.environ, {"GH_TOKEN": "previous-token"}), \
+                patch.object(adapter.pull_requests, "ensure_pull_request") as helper, \
+                patch.object(adapter.pull_requests, "hold_promotion_pull_requests", return_value=[7]) as blocked:
+            result = adapter.publish(self.args)
+            self.assertEqual(os.environ["GH_TOKEN"], "previous-token")
+        helper.assert_not_called()
+        blocked.assert_called_once_with(repository="widget-company/environment-config",
+                                        base="release/2026", head="promotion/preview/service",
+                                        robot="fixture-robot")
+        self.assertEqual(result, {"status": "held", "marker": "environments/preview/hold.json",
+                                  "reason": "candidate regressed", "head": "promotion/preview/service",
+                                  "held_pull_requests": [7]})
+
+    def test_hold_marker_fails_closed_when_unreadable_or_incomplete(self):
+        cases = {"{not json": "readable JSON", "[]": "JSON object", "{}": "single-line reason",
+                 '{"reason": ""}': "single-line reason", '{"reason": "two\\nlines"}': "single-line reason",
+                 '{"reason": "' + "x" * 201 + '"}': "single-line reason"}
+        for document, message in cases.items():
+            with self.subTest(document=document[:20]):
+                self.hold_marker(document)
+                with patch.object(adapter.pull_requests, "ensure_pull_request") as helper, \
+                        self.assertRaisesRegex(ValueError, message):
+                    adapter.publish(self.args)
+                helper.assert_not_called()
+
+    def test_hold_marker_symlink_is_rejected_not_followed(self):
+        path = self.source / "environments/preview/hold.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(self.root / "outside.json")
+        with patch.object(adapter.pull_requests, "ensure_pull_request") as helper, \
+                self.assertRaisesRegex(ValueError, "regular file"):
+            adapter.publish(self.args)
+        helper.assert_not_called()
+
     def test_symlink_cannot_send_helper_outside_repository(self):
         target = self.config["targets"]["preview/service"]
         path = self.source / target["files"][0]["path"]

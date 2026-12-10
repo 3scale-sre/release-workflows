@@ -109,6 +109,28 @@ def scoped(pull, repository, base, robot):
             and pull.get("head", {}).get("repo", {}).get("full_name") == repository)
 
 
+def hold_promotion_pull_requests(*, repository, base, head, robot,
+                                 label="do-not-merge/hold", github=None):
+    """Block every open robot pull request for an explicit head/base.
+
+    A declared promotion hold stops new publication. A review opened before the hold
+    took effect is not closed or rewritten: the hold label is only added, so the
+    existing diff stays reviewable and Tideless/manual merging stays blocked until a
+    human removes it. Returns the numbers that received the label.
+    """
+    github = github or GitHub(repository)
+    pending = [pull["number"] for pull in github.pulls(base)
+               if pull.get("head", {}).get("ref") == head
+               and scoped(pull, repository, base, robot)
+               and label not in label_names(pull)]
+    if not pending:
+        return []
+    github.ensure_labels({label})
+    for number in pending:
+        github.add_labels(number, {label})
+    return pending
+
+
 def ensure_pull_request(source, *, repository, base, head, files, title, body,
                         robot, robot_email, purpose, stream_marker, labels=(),
                         hold=False, sign=False, remote="origin", github=None, supersede=True):
