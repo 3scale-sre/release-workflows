@@ -10,7 +10,7 @@ import re
 import subprocess
 import tempfile
 
-from base_image_selectors import select, split_pin
+from base_image_selectors import expected_stream, select, split_pin
 from image_recipe import load_recipe, safe_path
 from pull_requests import assert_allowed, changed_paths, ensure_pull_request, git, validate_paths
 
@@ -93,12 +93,8 @@ def bump(source, recipe, update_id, base_branch="main", *, dry_run=False,
         if compare_ref is not None:
             options["compare_ref"] = compare_ref
         proposals = select(update["selector"], pins, **options)
-        # The recipe stream describes the currently supported branch or UBI tag.
-        if update["selector"]["type"] == "product-supported-stream":
-            actual_stream = update["selector"]["branch"]
-        else:
-            actual_stream = split_pin(pins[update["selector"].get("builder_pin", "builder")])[1]
-        if update["stream"] != actual_stream:
+        # The recipe stream describes the currently supported branch, image line, or tag.
+        if update["stream"] != expected_stream(update["selector"], pins):
             raise ValueError("update.stream must match the pinned supported stream")
     component = token(f"{document['producer']}-{update_id}")[:64]
     results = []

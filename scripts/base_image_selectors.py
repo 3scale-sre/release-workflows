@@ -7,6 +7,8 @@ import urllib.parse
 
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 PRODUCT_TAG = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\Z")
+TAG_LINE = re.compile(r"([0-9]+\.[0-9]+)(?:\.([0-9]+))?\Z")
+PIN_ID = re.compile(r"[a-z][a-z0-9_-]*\Z")
 
 
 def split_pin(value):
@@ -123,10 +125,92 @@ def ubi_pair(selector, pins, registry):
     return proposals
 
 
+def base_inputs(selector, pins, registry):
+    """Refresh declared compiler/runtime inputs without crossing their declared line.
+
+    Two pin modes are supported, both keyed to a reviewed repository:
+    `tag-line` advances to the newest patch of the pinned minor line and refreshes
+    the digest of that line when no patch is newer; `floating-tag` keeps its tag and
+    refreshes the digest, which is how runtime data (CA certificates, timezone data,
+    a nonroot user) moves without a compiler change. Line changes are never proposed:
+    they are a reviewed recipe edit.
+    """
+    rules = selector.get("pins")
+    if not isinstance(rules, list) or not rules:
+        raise ValueError("base-inputs selector requires pin rules")
+    ids = [rule.get("pin") if isinstance(rule, dict) else None for rule in rules]
+    if any(not isinstance(pin, str) or not PIN_ID.fullmatch(pin) for pin in ids) or len(set(ids)) != len(ids):
+        raise ValueError("base-inputs pins must be unique lowercase pin IDs")
+    selected = dict(pins)
+    advanced = False
+    refreshed = False
+    for rule in rules:
+        pin = rule["pin"]
+        if pin not in pins:
+            raise ValueError(f"base-inputs pin {pin} is not declared by the adapter")
+        repository, tag, digest = split_pin(pins[pin])
+        if repository != rule.get("repository"):
+            raise ValueError(f"base-inputs pin {pin} does not match the configured repository")
+        mode = rule.get("mode")
+        if mode == "tag-line":
+            line = rule.get("line")
+            match = TAG_LINE.fullmatch(tag)
+            if not isinstance(line, str) or not match or match[1] != line:
+                raise ValueError(f"base-inputs pin {pin} does not belong to the configured line")
+            newest, newest_version = None, None
+            for candidate in registry.tags(repository):
+                candidate_match = TAG_LINE.fullmatch(candidate)
+                if not candidate_match or candidate_match[1] != line or not candidate_match[2]:
+                    continue
+                if newest is None or version(candidate) > newest_version:
+                    newest, newest_version = candidate, version(candidate)
+            remote_pinned = registry.digest(repository, tag)
+            if newest is not None and version(newest) > version(tag):
+                selected[pin] = f"{repository}:{newest}@{registry.digest(repository, newest)}"
+                advanced = True
+            elif remote_pinned != digest:
+                selected[pin] = f"{repository}:{tag}@{remote_pinned}"
+                refreshed = True
+        elif mode == "floating-tag":
+            tag_line = rule.get("tag")
+            if not isinstance(tag_line, str) or tag != tag_line:
+                raise ValueError(f"base-inputs pin {pin} does not carry the configured floating tag")
+            remote_tag = registry.digest(repository, tag)
+            if remote_tag != digest:
+                selected[pin] = f"{repository}:{tag}@{remote_tag}"
+                refreshed = True
+        else:
+            raise ValueError("unsupported base-inputs pin mode")
+    if selected == pins:
+        return []
+    return [{"kind": "bump" if advanced else "refresh", "stream": expected_stream(selector, pins),
+             "held": False, "pins": selected}]
+
+
+def expected_stream(selector, pins):
+    """The reviewed stream an update entry must declare for its selector."""
+    kind = selector.get("type")
+    if kind == "product-supported-stream":
+        return selector["branch"]
+    if kind == "ubi-pair":
+        return split_pin(pins[selector.get("builder_pin", "builder")])[1]
+    if kind == "base-inputs":
+        rules = selector.get("pins") or []
+        for rule in rules:
+            if isinstance(rule, dict) and rule.get("mode") == "tag-line":
+                return rule["line"]
+        if rules and isinstance(rules[0], dict):
+            return rules[0].get("tag")
+        raise ValueError("base-inputs selector requires pin rules")
+    raise ValueError("unsupported base image selector type")
+
+
 def select(selector, pins, registry=None, compare_ref=compare):
     registry = registry or Skopeo()
     if selector.get("type") == "product-supported-stream":
         return product_supported_stream(selector, pins, registry, compare_ref)
     if selector.get("type") == "ubi-pair":
         return ubi_pair(selector, pins, registry)
+    if selector.get("type") == "base-inputs":
+        return base_inputs(selector, pins, registry)
     raise ValueError("unsupported base image selector type")

@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from base_image_selectors import select
+from base_image_selectors import expected_stream, select
 
 UBI_BUILDER = "registry.access.redhat.com/ubi9/ubi"
 UBI_RUNTIME = "registry.access.redhat.com/ubi9/ubi-minimal"
@@ -202,6 +202,109 @@ class UBISelectorTests(unittest.TestCase):
         del self.registry.digests[UBI_RUNTIME, "9.10"]
         with self.assertRaises(KeyError):
             select({"type": "ubi-pair"}, self.pins, self.registry)
+
+
+GOLANG = "mirror.gcr.io/library/golang"
+DISTROLESS = "gcr.io/distroless/static"
+
+
+class BaseInputsSelectorTests(unittest.TestCase):
+    """Compiler line advance and runtime-data digest refresh, exercised separately."""
+
+    def setUp(self):
+        self.registry = Registry()
+        self.registry.listings[GOLANG] = ["1.26", "1.26.9", "1.26.12", "1.27.1", "1.26-alpine", "latest"]
+        self.registry.listings[DISTROLESS] = ["nonroot", "debug"]
+        self.registry.digests[GOLANG, "1.26"] = digest("a")
+        self.registry.digests[GOLANG, "1.26.9"] = digest("b")
+        self.registry.digests[GOLANG, "1.26.12"] = digest("c")
+        self.registry.digests[GOLANG, "1.27.1"] = digest("d")
+        self.registry.digests[DISTROLESS, "nonroot"] = digest("e")
+        self.pins = {"builder": f"{GOLANG}:1.26@{digest('a')}",
+                     "runtime": f"{DISTROLESS}:nonroot@{digest('e')}"}
+        self.selector = {"type": "base-inputs", "pins": [
+            {"pin": "builder", "repository": GOLANG, "mode": "tag-line", "line": "1.26"},
+            {"pin": "runtime", "repository": DISTROLESS, "mode": "floating-tag", "tag": "nonroot"}]}
+
+    def run_selector(self, selector=None, pins=None):
+        return select(selector or self.selector, pins or self.pins, self.registry)
+
+    def test_up_to_date_inputs_propose_nothing(self):
+        newest = dict(self.pins, builder=f"{GOLANG}:1.26.12@{digest('c')}")
+        self.assertEqual(self.run_selector(pins=newest), [])
+
+    def test_newest_patch_of_the_pinned_line_wins_and_other_lines_are_ignored(self):
+        result = self.run_selector()[0]
+        self.assertEqual(result["pins"]["builder"], f"{GOLANG}:1.26.12@{digest('c')}")
+        self.assertEqual(result["pins"]["runtime"], self.pins["runtime"])
+        self.assertEqual(result["kind"], "bump")
+        self.assertEqual(result["stream"], "1.26")
+        self.assertFalse(result["held"])
+
+    def test_floating_minor_tag_is_replaced_by_the_newest_patch_of_its_line(self):
+        self.registry.digests[GOLANG, "1.26"] = digest("c")
+        result = self.run_selector()[0]
+        self.assertEqual(result["pins"]["builder"], f"{GOLANG}:1.26.12@{digest('c')}")
+
+    def test_rebuilt_floating_minor_refreshes_the_same_tag_when_no_patch_is_newer(self):
+        pins = dict(self.pins, builder=f"{GOLANG}:1.26.12@{digest('b')}")
+        result = self.run_selector(pins=pins)[0]
+        self.assertEqual(result["pins"]["builder"], f"{GOLANG}:1.26.12@{digest('c')}")
+        self.assertEqual(result["kind"], "refresh")
+
+    def test_runtime_data_refresh_keeps_its_tag(self):
+        self.registry.digests[DISTROLESS, "nonroot"] = digest("f")
+        pins = dict(self.pins, builder=f"{GOLANG}:1.26.12@{digest('c')}")
+        result = self.run_selector(pins=pins)[0]
+        self.assertEqual(result["pins"]["runtime"], f"{DISTROLESS}:nonroot@{digest('f')}")
+        self.assertEqual(result["kind"], "refresh")
+        self.assertEqual(result["stream"], "1.26")
+
+    def test_compiler_and_runtime_changes_are_one_proposal(self):
+        self.registry.digests[DISTROLESS, "nonroot"] = digest("f")
+        result = self.run_selector()
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["kind"], "bump")
+        self.assertEqual(result[0]["pins"], {"builder": f"{GOLANG}:1.26.12@{digest('c')}",
+                                             "runtime": f"{DISTROLESS}:nonroot@{digest('f')}"})
+
+    def test_repository_line_tag_and_mode_must_match_the_declaration(self):
+        cases = [
+            ({"pin": "builder", "repository": "docker.io/library/golang", "mode": "tag-line", "line": "1.26"},
+             "configured repository"),
+            ({"pin": "builder", "repository": GOLANG, "mode": "tag-line", "line": "1.27"},
+             "configured line"),
+            ({"pin": "runtime", "repository": DISTROLESS, "mode": "floating-tag", "tag": "debug"},
+             "floating tag"),
+            ({"pin": "runtime", "repository": DISTROLESS, "mode": "auto"}, "pin mode"),
+            ({"pin": "missing", "repository": DISTROLESS, "mode": "floating-tag", "tag": "nonroot"},
+             "not declared by the adapter"),
+        ]
+        for rule, message in cases:
+            selector = {"type": "base-inputs", "pins": [rule]}
+            with self.subTest(rule=rule), self.assertRaisesRegex(ValueError, message):
+                self.run_selector(selector=selector)
+
+    def test_pin_ids_must_be_unique_lowercase_tokens(self):
+        with self.assertRaisesRegex(ValueError, "requires pin rules"):
+            self.run_selector(selector={"type": "base-inputs", "pins": []})
+        for pins in ([{"pin": "Runtime", "repository": DISTROLESS, "mode": "floating-tag", "tag": "nonroot"}],
+                     [{"pin": "runtime", "repository": DISTROLESS, "mode": "floating-tag", "tag": "nonroot"},
+                      {"pin": "runtime", "repository": DISTROLESS, "mode": "floating-tag", "tag": "nonroot"}]):
+            selector = {"type": "base-inputs", "pins": pins}
+            with self.subTest(pins=pins), self.assertRaisesRegex(ValueError, "unique lowercase pin IDs"):
+                self.run_selector(selector=selector)
+
+    def test_expected_stream_tracks_the_declared_line_or_floating_tag(self):
+        self.assertEqual(expected_stream(self.selector, self.pins), "1.26")
+        runtime_only = {"type": "base-inputs", "pins": [
+            {"pin": "runtime", "repository": DISTROLESS, "mode": "floating-tag", "tag": "nonroot"}]}
+        self.assertEqual(expected_stream(runtime_only, self.pins), "nonroot")
+        self.assertEqual(expected_stream({"type": "ubi-pair"}, {"builder": f"{UBI_BUILDER}:9.6@{digest('a')}"}), "9.6")
+        self.assertEqual(expected_stream({"type": "product-supported-stream", "branch": "release/2026"}, {}),
+                         "release/2026")
+        with self.assertRaisesRegex(ValueError, "unsupported base image selector type"):
+            expected_stream({"type": "unknown"}, {})
 
 
 if __name__ == "__main__":

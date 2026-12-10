@@ -161,8 +161,11 @@ Supported selectors are deliberately finite:
 | --- | --- |
 | `product-supported-stream` | `repository`, `upstream_repo` (`owner/name`), supported `branch`, optional `pin` ID (default `base`); selects newer version/build tags only with matching upstream repository and commits contained in the supported branch, then considers a same-tag digest rebuild |
 | `ubi-pair` | Optional `builder_pin` and `runtime_pin` IDs (defaults `builder`/`runtime`); approved same-major UBI9/UBI10 `ubi`/`ubi-minimal` repositories, both on the same major.minor tag; the IDs may be identical for one common base |
+| `base-inputs` | `pins`: a nonempty list of `{pin, repository, mode, ...}` rules, each keyed to the repository already written in that pin. `mode: tag-line` with `line` (`1.26`) advances to the newest patch of that line and refreshes the digest of the pinned tag when no patch is newer; `mode: floating-tag` with `tag` (`nonroot`) keeps its tag and refreshes only the digest, which is how runtime data moves without a compiler change. All changed pins become one proposal (`bump` or `refresh`); a line or tag change is a reviewed recipe edit, never an automatic decision |
 
-`update.stream` equals the supported product branch or current UBI stream tag.
+`update.stream` equals the supported product branch, the current UBI stream tag, the
+`base-inputs` compiler line (or the floating tag when the selector has no `tag-line`
+rule), or the pinned image tag.
 UBI resolves current-stream digest fixes independently of a held newer-minor
 proposal, choosing only streams present in both repositories. Major/profile
 migrations are reviewed source changes, not automatic selector decisions.
