@@ -154,6 +154,44 @@ class BaseImageBumpTests(unittest.TestCase):
         self.assertEqual(again["proposals"][0]["number"], proposal["number"])
         self.assertEqual(len(self.github.rows), 1)
 
+    def test_base_inputs_update_advances_the_line_and_refreshes_runtime_data(self):
+        golang = "mirror.gcr.io/library/golang"
+        runtime = "gcr.io/distroless/static"
+        self.pins = {"builder": f"{golang}:1.26@{digest('a')}", "runtime": f"{runtime}:nonroot@{digest('e')}"}
+        self.registry.listings[golang] = ["1.26", "1.26.9", "1.27.1"]
+        self.registry.digests[golang, "1.26"] = digest("a")
+        self.registry.digests[golang, "1.26.9"] = digest("b")
+        self.registry.digests[golang, "1.27.1"] = digest("c")
+        self.registry.listings[runtime] = ["nonroot"]
+        self.registry.digests[runtime, "nonroot"] = digest("f")
+        self.recipe["updates"][0].update(stream="1.26", selector={"type": "base-inputs", "pins": [
+            {"pin": "builder", "repository": golang, "mode": "tag-line", "line": "1.26"},
+            {"pin": "runtime", "repository": runtime, "mode": "floating-tag", "tag": "nonroot"}]})
+        self.commit_recipe()
+        proposal = self.run_bump()["proposals"][0]
+        self.assertEqual(proposal["kind"], "bump")
+        self.assertEqual(proposal["stream"], "1.26")
+        self.assertFalse(proposal["held"])
+        self.assertEqual(proposal["pins"], {"builder": f"{golang}:1.26.9@{digest('b')}",
+                                           "runtime": f"{runtime}:nonroot@{digest('f')}"})
+        selected = json.loads(self.git("show", f"refs/remotes/origin/{proposal['head']}:pins.json"))
+        self.assertEqual(selected, proposal["pins"])
+        self.assertEqual(len(self.github.rows), 1)
+        # The proposal is reconciled in place until it merges: the base pins are unchanged.
+        again = self.run_bump()
+        self.assertEqual(again["proposals"][0]["number"], proposal["number"])
+        self.assertEqual(len(self.github.rows), 1)
+
+    def test_base_inputs_stream_must_match_the_declared_line(self):
+        self.recipe["updates"][0].update(stream="1.27", selector={"type": "base-inputs", "pins": [
+            {"pin": "builder", "repository": self.repo, "mode": "tag-line", "line": "1.26"}]})
+        self.pins = {"builder": f"{self.repo}:1.26.9@{digest('a')}"}
+        self.registry.listings[self.repo] = ["1.26.9"]
+        self.registry.digests[self.repo, "1.26.9"] = digest("a")
+        self.commit_recipe()
+        with self.assertRaisesRegex(ValueError, "update.stream"):
+            self.run_bump()
+
     def test_distinct_update_ids_preserve_independent_prs_and_branches(self):
         first = self.recipe["updates"][0]
         first["id"] = "os_base"
