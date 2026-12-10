@@ -228,6 +228,22 @@ class PromotionWriterTests(unittest.TestCase):
         self.git("push", "origin", "HEAD:release/2026")
         self.assertEqual(self.reconcile(candidate=self.candidate())[1], "no")
 
+    def test_semver_order_rejects_equal_and_older_across_both_blocks(self):
+        target = self.target()
+        target["tag_order"] = "semver"
+        documents = self.documents(target)
+        for tag in ("v0.9.9", "v1.0.0"):
+            with self.subTest(tag=tag):
+                self.assertEqual(writer.candidate_documents(target, documents, self.candidate(tag)), documents)
+        self.assertNotEqual(writer.candidate_documents(target, documents, self.candidate()), documents)
+
+    def test_semver_equal_tag_ignores_new_annotations(self):
+        target = self.target()
+        target["tag_order"] = "semver"
+        documents = self.documents(target)
+        candidate = self.candidate("v1.0.0") | {"IMAGE_DIGEST": "sha256:" + "a" * 64}
+        self.assertEqual(writer.candidate_documents(target, documents, candidate), documents)
+
     def test_annotations_and_source_metadata_are_data_not_scripts(self):
         payload = '$(touch injected); `touch injected`; " | load("/etc/passwd")'
         candidate = self.candidate()
@@ -300,7 +316,7 @@ class PromotionMappingTests(unittest.TestCase):
         mutations = [lambda t: t.update(repository="invalid"), lambda t: t.update(base="--upload-pack=bad"),
                      lambda t: t.update(branch=t["base"]), lambda t: t.update(accepted_image_names=[]),
                      lambda t: t.update(accepted_image_names=["attacker.invalid/other"]),
-                     lambda t: t.update(labels="automatic"), lambda t: t.update(annotation_fields={}),
+                     lambda t: t.update(tag_order="script"), lambda t: t.update(labels="automatic"), lambda t: t.update(annotation_fields={}),
                      lambda t: t["files"][0].update(fields=[]), lambda t: t["files"][0].update(kind="copy"),
                      lambda t: t["files"][0].update(path="../outside"), lambda t: t["files"][0].update(path=".git/config"),
                      lambda t: t["files"][0].update(path="/tmp/outside"), lambda t: t["files"][0].update(path="./bad"),

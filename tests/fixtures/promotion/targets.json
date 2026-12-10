@@ -33,7 +33,8 @@
       "accepted_image_names": [
         "registry.example/team/service",
         "legacy.example/team/service"
-      ]
+      ],
+      "tag_order": "none"
     },
     "preview/proxy": {
       "repository": "widget-company/environment-config",
@@ -68,7 +69,8 @@
       "accepted_image_names": [
         "registry.example/team/proxy",
         "legacy.example/team/proxy"
-      ]
+      ],
+      "tag_order": "semver"
     },
     "production/service": {
       "repository": "widget-company/environment-config",
@@ -103,7 +105,8 @@
             ".spec.secondary.image"
           ]
         }
-      ]
+      ],
+      "tag_order": "none"
     },
     "production/proxy": {
       "repository": "widget-company/environment-config",
@@ -139,7 +142,8 @@
             ".[] | select(.path == \"/spec/secondary/image\") | .value"
           ]
         }
-      ]
+      ],
+      "tag_order": "semver"
     }
   }
 }
