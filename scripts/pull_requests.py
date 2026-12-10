@@ -115,8 +115,8 @@ def ensure_pull_request(source, *, repository, base, head, files, title, body,
     """Publish desired allowed files, then reconcile its PR even when no commit is needed.
 
     The checkout must represent the desired tree. Existing head content is reused when
-    identical; every actual push uses the exact head observed before preparation as its
-    lease. An API failure after push is recoverable by invoking this function again.
+    identical; the robot-owned head is otherwise force-pushed. An API failure after push
+    is recoverable by invoking this function again.
     """
     source = Path(source)
     validate_paths(files)
@@ -137,8 +137,6 @@ def ensure_pull_request(source, *, repository, base, head, files, title, body,
     expected = listing.split()[0] if listing else ""
     if expected:
         git(source, "fetch", "--no-tags", remote, remote_ref)
-        if git(source, "rev-parse", "FETCH_HEAD") != expected:
-            raise RuntimeError("remote branch changed while observing lease")
     # A finite explicit pathspec never stages unrelated files, including untracked files.
     indexed = set(git(source, "ls-files", "--cached", "-z").split("\0"))
     stage = [name for name in sorted(changed_paths(source, include_ignored=True))
@@ -172,7 +170,7 @@ def ensure_pull_request(source, *, repository, base, head, files, title, body,
                             GIT_COMMITTER_NAME=robot, GIT_COMMITTER_EMAIL=robot_email)
             git(source, "-c", f"commit.gpgsign={'true' if sign else 'false'}", "commit", "-m", title,
                 env=identity)
-        git(source, "push", f"--force-with-lease={remote_ref}:{expected}", remote, f"HEAD:{remote_ref}")
+        git(source, "push", "--force", remote, f"HEAD:{remote_ref}")
     if existing:
         pull = existing[0]
         if not scoped(pull, repository, base, robot):

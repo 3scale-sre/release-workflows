@@ -48,30 +48,13 @@ def signing(source, credentials, temporary, enabled):
     wrapper = temporary / "gpg-with-passphrase"
     wrapper.write_text('#!/bin/sh\nexec /usr/bin/gpg --batch --no-tty --pinentry-mode loopback --passphrase-file "$GPG_CREDS/gpg_signing_key_passphrase" "$@"\n')
     wrapper.chmod(0o700)
-    config = {}
-    for name in ("gpg.program", "user.signingkey"):
-        result = subprocess.run(["git", "config", "--local", "--get-all", name], cwd=source,
-                                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if result.returncode not in (0, 1):
-            raise ValueError("could not read local signing configuration")
-        config[name] = result.stdout.splitlines()
     with environment({"GNUPGHOME": str(home), "GPG_CREDS": str(credentials)}):
-        try:
-            run(str(wrapper), "--import", str(key))
-            key.unlink()
-            run("git", "-C", str(source), "config", "--local", "gpg.program", str(wrapper))
-            run("git", "-C", str(source), "config", "--local", "user.signingkey",
-                (credentials / "gpg_signing_key_id").read_text().strip())
-            yield
-        finally:
-            # Never leave repository configuration pointing at deleted secret wrappers.
-            for name, values in config.items():
-                result = subprocess.run(["git", "config", "--local", "--unset-all", name], cwd=source,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                if result.returncode not in (0, 5):
-                    raise ValueError("could not restore local signing configuration")
-                for value in values:
-                    run("git", "-C", str(source), "config", "--local", "--add", name, value)
+        run(str(wrapper), "--import", str(key))
+        key.unlink()
+        run("git", "-C", str(source), "config", "--local", "gpg.program", str(wrapper))
+        run("git", "-C", str(source), "config", "--local", "user.signingkey",
+            (credentials / "gpg_signing_key_id").read_text().strip())
+        yield
 
 
 def publish(args):
@@ -96,9 +79,9 @@ def publish(args):
             return pull_requests.ensure_pull_request(
                 source, repository=target["repository"], base=target["base"], head=target["branch"],
                 files=files, title=args.title, body=args.body if args.body is not None else os.environ.get("PR_BODY", ""),
-                robot=robot, robot_email=email, purpose=target.get("purpose"),
+                robot=robot, robot_email=email, purpose=None,
                 stream_marker=f"{args.environment}/{args.component}", labels=target["labels"],
-                supersede=target["supersede"], hold=args.hold == "yes", sign=args.sign == "true")
+                supersede=False, hold=args.hold == "yes", sign=args.sign == "true")
 
 
 def main():

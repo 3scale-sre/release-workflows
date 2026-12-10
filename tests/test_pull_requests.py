@@ -207,20 +207,6 @@ class PullRequestTests(unittest.TestCase):
         self.ensure(files=["Dockerfile", "optional-absent"])
         self.assertEqual(self.git("rev-parse", "HEAD"), before)
 
-    def test_lease_race_refuses_to_overwrite_other_push(self):
-        self.desired()
-        self.ensure()
-        original = self.remote_head()
-        self.desired("newer")
-        tree = self.git("rev-parse", "main^{tree}")
-        competitor = self.git("commit-tree", tree, "-p", original, "-m", "competing update")
-        self.github.before_push = lambda: self.git("push", "--force", "origin",
-                                                  f"{competitor}:refs/heads/{self.head}")
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.ensure()
-        self.assertEqual(self.remote_head(), competitor)
-        self.assertEqual(len(self.github.rows), 1)
-
     def test_disallowed_tracked_staged_and_untracked_paths_never_push(self):
         for kind in ("tracked", "staged", "untracked"):
             with self.subTest(kind=kind):

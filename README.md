@@ -182,11 +182,10 @@ Readable slugs are disambiguated by a hash of that complete identity tuple.
 Only explicitly allowed changed paths are staged, including declared ignored
 outputs; unrelated ignored caches remain untouched. Optional signing is
 available through the standalone PR helper.
-Pushes use an explicit expected-head lease. The helper ensures the PR exists
-whenever the desired branch differs from main, including after a prior successful
-push followed by an API failure. Already-desired main is a no-op, not an empty
-commit. A lease conflict fails; retry from fresh base rather than overwriting a
-competing push.
+The robot-owned head branch is force-pushed when its content differs. The helper
+ensures the PR exists whenever the desired branch differs from main, including
+after a prior successful push followed by an API failure. Already-desired main is
+a no-op, not an empty commit.
 
 PR lookup uses explicit repository/base/head identity. Existing holds and human
 labels are retained. The purpose label `automated/base-image-bump` and, for held
@@ -207,9 +206,10 @@ For human-reviewed promotions, call the standalone helper with
 `--no-purpose --no-supersede` (API: `purpose=None, supersede=False`).
 This adds no purpose label and never closes another review, while retaining the
 same signed/scoped Git and missing-PR recovery behavior. `--no-supersede` also
-works with an explicit `--purpose` when labeled promotion PRs must remain
-independent. Unlabeled supersession is rejected. Existing base-bump callers
-retain their purpose label and scoped supersession by default.
+works with an explicit `--purpose`. Unlabeled supersession is rejected. Base-bump
+callers retain their purpose label and scoped supersession by default. Mapped
+promotion always uses the independent mode, since each target has one fixed head
+branch that is updated in place.
 
 ### Consumer rollout
 
@@ -227,8 +227,8 @@ the shared helper does not guess their stream from a broad branch prefix.
 
 Consumers own the live `targets.json`: repositories, base/head branches, exact
 files and selectors, accepted image names (including any legacy aliases),
-annotation selectors, ordering, source/target relationships, labels, purpose,
-and explicit `supersede` policy. This repository owns execution:
+annotation selectors, source/target relationships and labels. This repository
+owns execution:
 
 - `scripts/promotion_writer.py candidate` fetches the configured fresh base and
   changes only configured image fields and metadata.
@@ -240,14 +240,16 @@ and explicit `supersede` policy. This repository owns execution:
   `pull_requests.ensure_pull_request`. It owns no helper download logic.
 
 All commands require `--mapping`, `--repository-dir`, `--environment` and
-`--component`. Writers additionally require `--path-result` and
-`--updated-result`; promotion accepts `--source-revision` (default `HEAD`).
+`--component`; promotion accepts `--source-revision` (default `HEAD`). The writers
+write only the mapped image `tag` (or full digest reference) and metadata
+annotations; image name and pull secret belong to the manifest and are only
+validated against `accepted_image_names`.
 Candidate inputs are `IMAGE_NAME` plus `IMAGE_TAG` for structured images or
 `IMAGE_REFERENCE` for a digest-pinned scalar reference. Optional metadata inputs
 are `IMAGE_DIGEST`, `IMAGE_BUILD_DATE`, `IMAGE_URL`, and
-`IMAGE_UPSTREAM_COMMIT_URL`. The complete configured path set is emitted even
-for a no-op, so the caller must still run PR reconciliation after every successful
-writer invocation.
+`IMAGE_UPSTREAM_COMMIT_URL`. Every configured path is subject to PR
+reconciliation, so the caller must run it after every successful writer
+invocation, including a no-op.
 
 The PR adapter requires `--author-dir`, `--gpg-dir`, and `--title`. The author
 directory contains `github_personal_access_token`, `github_username`, and
@@ -257,9 +259,8 @@ directory contains `github_personal_access_token`, `github_username`, and
 and removed afterward. `--body` defaults to `PR_BODY`; `--hold` defaults to `no`.
 Use `--sign false` only when signing is intentionally disabled by the caller.
 
-The mapping is version 1 and every target declares both `accepted_image_names`
-(including `image_name`) and boolean `supersede`. A null purpose with
-`supersede: false` preserves an unlabeled, independent human review. See
+The mapping is version 1 and every target declares `accepted_image_names`
+(including `image_name`). See
 [`tests/fixtures/promotion`](tests/fixtures/promotion) for a synthetic mapping
 covering structured, full-reference, JSON-patch, multi-file and source-promotion
 shapes. Selectors are finite literal object paths or supported JSON-patch
@@ -285,7 +286,7 @@ Its default mapping is synthetic. A consumer can provide `--mapping`, `--task`,
 `--ref-file`, `--helper-repository` and target-role options to run the same
 scenarios through every step of its actual Tekton PR Task, including the pinned
 helper checkout. Scenarios cover recovery after push/failed PR creation, exact
-multi-file Git trees, no-op main, held/labeled reviews, disabled supersession,
+multi-file Git trees, no-op main, held/labeled reviews, signed commits,
 and rejection of edits outside the configured paths.
 
 ## Operator contract
@@ -524,7 +525,7 @@ No live registry credentials or Kubernetes cluster are required.
 
 The image/base helpers additionally exercise partial-output retry, conflicting
 provenance, recursive input matching, paired base-stream selection, real
-bare-Git push/PR-failure recovery, lease races, holds, and scoped supersession.
+bare-Git push/PR-failure recovery, holds, and scoped supersession.
 
 The `image-publication` CI job runs:
 

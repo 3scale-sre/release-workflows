@@ -160,7 +160,7 @@ class Harness:
             '--mapping /opt/promotion/targets.json --repository-dir "$SOURCE" '
             '--environment "$DEPLOYMENT_ENVIRONMENT" --component "$COMPONENT" '
             '--author-dir "$AUTHOR" --gpg-dir "$GPG_CREDS" --title "$PR_TITLE" '
-            '--body "$PR_BODY" --sign "$SIGN" --hold "$HOLD"\n'
+            '--body "$PR_BODY" --hold "$HOLD"\n'
         ]
         helper = directory / "helper.git"
         self.git("clone", "--bare", "--no-hardlinks", str(helper_repository), str(helper))
@@ -178,6 +178,7 @@ class Harness:
                             "github_username": ROBOT,
                             "github_email": "promotion-smoke@example.invalid"}.items():
             (author / name).write_text(value + "\n")
+        self.generate_signing_key()
         binary = directory / "bin"
         binary.mkdir()
         (binary / "gh").write_text(FAKE_GH)
@@ -190,6 +191,24 @@ class Harness:
     def git(self, *args, cwd=None, check=True):
         return execute(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", *args],
                        cwd=cwd, env=self.git_env, check=check)
+
+    def generate_signing_key(self):
+        """Create a throwaway signing identity in the same layout as the robot credentials."""
+        credentials = self.directory / "gpg"
+        credentials.mkdir()
+        script = (
+            'set -eu\nexport GNUPGHOME=$(mktemp -d)\nchmod 700 "$GNUPGHOME"\n'
+            'printf "%s" fixture-passphrase > /fixture/gpg/gpg_signing_key_passphrase\n'
+            'gpg --batch --pinentry-mode loopback --passphrase-file /fixture/gpg/gpg_signing_key_passphrase '
+            '--quick-gen-key "Promotion Smoke <promotion-smoke@example.invalid>" ed25519 sign never\n'
+            'gpg --batch --pinentry-mode loopback --passphrase-file /fixture/gpg/gpg_signing_key_passphrase '
+            '--export-secret-keys | base64 -w0 > /fixture/gpg/gpg_signing_key_secret\n'
+            'gpg --list-secret-keys --with-colons | grep "^fpr" | head -1 | cut -d: -f10 '
+            '> /fixture/gpg/gpg_signing_key_id\n')
+        execute(["docker", "run", "--rm", "--pull=never", "--network=none", "--user",
+                 f"{os.getuid()}:{os.getgid()}", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                 "--env", "HOME=/tmp", "--volume", f"{self.directory}:/fixture:rw",
+                 "--entrypoint", "/bin/sh", self.image, "-c", script])
 
     def close(self):
         for name in tuple(self.containers):
@@ -205,7 +224,7 @@ class Harness:
         prefix = "/fixture/" + scenario.directory.name
         environment = {
             "HOME": "/fixture/home", "SOURCE": prefix + "/source", "AUTHOR": "/fixture/author",
-            "GPG_CREDS": "/fixture/unused-gpg", "SIGN": "false", "HOLD": "yes" if hold else "no",
+            "GPG_CREDS": "/fixture/gpg", "HOLD": "yes" if hold else "no",
             "DEPLOYMENT_ENVIRONMENT": scenario.key.split("/", 1)[0],
             "COMPONENT": scenario.key.split("/", 1)[1], "PR_TITLE": TITLE,
             "COMMIT_MESSAGE": "Fixture promotion commit", "PR_BODY": BODY,
@@ -230,7 +249,6 @@ class Harness:
             "params.commit_message_header": environment["PR_TITLE"],
             "params.commit_message": environment["COMMIT_MESSAGE"],
             "params.pr-description-details": environment["PR_BODY"],
-            "params.sign": environment["SIGN"],
             "params.hold": environment["HOLD"],
         }
         if self.task:
@@ -314,7 +332,7 @@ class Scenario:
         self.base_sha = self.git("rev-parse", "HEAD").stdout.strip()
         self.base_tree = self.remote_tree(self.target["base"])
         self.marker = f"<!-- image-update:{key} -->"
-        purpose = self.target.get("purpose") or "automation/fixture"
+        purpose = "automation/fixture"
         old = [self.pull(1, "obsolete", [purpose]),
                self.pull(2, "held-label", [purpose, "do-not-merge/hold"]),
                self.pull(3, "held-body", [purpose], body=self.marker + "\n/hold\n"),
@@ -374,18 +392,17 @@ class Scenario:
         changed = self.remote_git("diff", "--name-only", "-z", self.target["base"], self.target["branch"]).stdout
         require(set(filter(None, changed.split("\0"))) == set(self.paths), "not every allowed pin path was published")
         require(self.commit_count() == 2, "expected exactly base plus one promotion commit")
+        head = self.remote_git("cat-file", "commit", "refs/heads/" + self.target["branch"]).stdout
+        require("gpgsig " in head, "promotion commit is not signed")
 
     def current(self):
         pulls = [pull for pull in self.state()["pulls"] if pull["head"]["ref"] == self.target["branch"]]
         require(len(pulls) == 1, "expected exactly one explicit-head PR")
         return pulls[0]
 
-    def verify_old(self, *, superseded):
-        expected = copy.deepcopy(self.initial_pulls)
-        if superseded:
-            expected[0]["state"] = "closed"
+    def verify_old(self):
         actual = [pull for pull in self.state()["pulls"] if pull["number"] < 100]
-        require(actual == expected, "old proposals changed outside the eligible supersession scope")
+        require(actual == self.initial_pulls, "unrelated open proposals were changed")
 
     def verify_pull(self, expected_labels):
         pull = self.current()
@@ -407,7 +424,7 @@ def retry_and_hold(harness):
     require(scenario.state()["failed_creates"] == 1,
             f"Execution did not reach the injected PR-create failure:\n{result.stdout}\n{result.stderr}")
     scenario.verify_tree(expected)
-    scenario.verify_old(superseded=False)
+    scenario.verify_old()
     require(len(scenario.state()["pulls"]) == len(scenario.initial_pulls), "failed create left a PR")
     pushed = scenario.head()
     count = scenario.commit_count()
@@ -415,8 +432,8 @@ def retry_and_hold(harness):
     require(scenario.head() == pushed and scenario.commit_count() == count,
             "retry created an additional commit instead of reconciling the pushed branch")
     scenario.verify_tree(expected)
-    scenario.verify_pull({*scenario.target["labels"], scenario.target["purpose"]})
-    scenario.verify_old(superseded=scenario.target["supersede"])
+    scenario.verify_pull(set(scenario.target["labels"]))
+    scenario.verify_old()
     # Simulate a reviewer holding and labeling the live PR between reconciliations.
     state = scenario.state()
     current = next(pull for pull in state["pulls"] if pull["number"] == 100)
@@ -426,11 +443,11 @@ def retry_and_hold(harness):
     harness.run(scenario)
     require(scenario.head() == pushed and scenario.commit_count() == count,
             "held PR refresh created an unnecessary commit")
-    pull = scenario.verify_pull({*scenario.target["labels"], scenario.target["purpose"],
+    pull = scenario.verify_pull({*scenario.target["labels"],
                                  "do-not-merge/hold", "human/reviewed"})
     require("/hold" in pull["body"].splitlines(), "existing reviewer hold was discarded")
     scenario.verify_tree(expected)
-    scenario.verify_old(superseded=scenario.target["supersede"])
+    scenario.verify_old()
     print("PASS push/create-failure/retry and existing reviewer hold/labels")
 
 
@@ -453,12 +470,10 @@ def publish_all_paths(harness, name, key, *, hold=False):
     harness.run(scenario, hold=hold)
     scenario.verify_tree(expected)
     expected_labels = set(scenario.target["labels"])
-    if scenario.target.get("purpose"):
-        expected_labels.add(scenario.target["purpose"])
     if hold:
         expected_labels.add("do-not-merge/hold")
     scenario.verify_pull(expected_labels)
-    scenario.verify_old(superseded=scenario.target["supersede"])
+    scenario.verify_old()
     print(f"PASS {key}: complete {len(scenario.paths)}-file Git tree and GitHub policy")
 
 

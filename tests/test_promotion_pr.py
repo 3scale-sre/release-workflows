@@ -68,10 +68,6 @@ class PromotionPRTests(unittest.TestCase):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     adapter.publish(args)
             helper.assert_not_called()
-        del self.config["targets"]["preview/service"]["supersede"]
-        self.mapping.write_text(json.dumps(self.config))
-        with self.assertRaisesRegex(ValueError, "supersede"):
-            adapter.publish(self.args)
 
     def test_symlink_cannot_send_helper_outside_repository(self):
         target = self.config["targets"]["preview/service"]
@@ -94,8 +90,6 @@ class PromotionPRTests(unittest.TestCase):
 
     def test_signing_material_stays_outside_source_and_is_removed(self):
         credentials = self.prepare_signing()
-        self.git("config", "gpg.program", "existing-gpg")
-        self.git("config", "user.signingkey", "EXISTING-KEY")
         real_run = adapter.run
         observed = {}
         def boundary(*args, **kwargs):
@@ -122,10 +116,8 @@ class PromotionPRTests(unittest.TestCase):
             self.assertEqual(os.environ["GNUPGHOME"], "old-home")
             self.assertEqual(os.environ["GPG_CREDS"], "old-credentials")
         self.assertFalse(observed["temporary"].exists())
-        self.assertEqual(self.git("config", "gpg.program"), "existing-gpg")
-        self.assertEqual(self.git("config", "user.signingkey"), "EXISTING-KEY")
 
-    def test_import_failure_removes_secret_files_and_restores_configuration(self):
+    def test_import_failure_removes_secret_files(self):
         self.prepare_signing()
         real_run = adapter.run
         observed = {}
@@ -137,9 +129,6 @@ class PromotionPRTests(unittest.TestCase):
         with patch.object(adapter, "run", side_effect=boundary), self.assertRaises(subprocess.CalledProcessError):
             adapter.publish(self.args)
         self.assertFalse(observed["temporary"].exists())
-        for name in ("gpg.program", "user.signingkey"):
-            result = subprocess.run(["git", "config", "--local", "--get", name], cwd=self.source, capture_output=True)
-            self.assertEqual(result.returncode, 1)
 
     def test_cli_requires_explicit_mapping_and_identity(self):
         with patch.object(sys, "argv", ["promotion_pr.py"]), self.assertRaises(SystemExit) as error:

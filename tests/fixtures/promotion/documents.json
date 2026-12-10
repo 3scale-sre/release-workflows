@@ -13,12 +13,14 @@
     "spec": {
       "primary": {
         "image": {
-          "tag": "v1.0.0"
+          "tag": "v1.0.0",
+          "name": "registry.example/team/service"
         }
       },
       "secondary": {
         "image": {
-          "tag": "v1.0.0"
+          "tag": "v1.0.0",
+          "name": "registry.example/team/service"
         }
       },
       "replicas": 2,
@@ -77,12 +79,16 @@
     "spec": {
       "primary": {
         "image": {
-          "tag": "v1.0.0"
+          "tag": "v1.0.0",
+          "name": "registry.example/team/service",
+          "pullSecretName": "registry-access"
         }
       },
       "secondary": {
         "image": {
-          "tag": "v1.0.0"
+          "tag": "v1.0.0",
+          "name": "registry.example/team/service",
+          "pullSecretName": "registry-access"
         }
       },
       "replicas": 5,

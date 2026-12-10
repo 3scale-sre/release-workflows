@@ -69,8 +69,8 @@ def validate_selector(field, *, annotation=False, patch=False):
 def validate_target(target, environment, component):
     if not isinstance(target, dict) or target.get("environment") != environment or target.get("component") != component:
         raise ValueError("mapping target identity mismatch")
-    required = {"repository", "base", "branch", "labels", "purpose", "supersede", "image_name",
-                "accepted_image_names", "pull_secret", "tag_order", "files", "image_members", "annotation_fields"}
+    required = {"repository", "base", "branch", "labels", "image_name",
+                "accepted_image_names", "files", "annotation_fields"}
     if not required.issubset(target):
         raise ValueError(f"mapping target missing fields: {sorted(required - target.keys())}")
     if not isinstance(target.get("repository"), str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target["repository"]):
@@ -81,24 +81,15 @@ def validate_target(target, environment, component):
         command(["git", "check-ref-format", "--branch", ref])
     if target["base"] == target["branch"]:
         raise ValueError("mapping base and branch must differ")
-    if target.get("tag_order") not in ("none", "semver"):
-        raise ValueError("unsupported candidate ordering policy")
     labels = target.get("labels")
     if not isinstance(labels, list) or any(not isinstance(label, str) or not label or any(c in label for c in "\0\r\n") for label in labels):
         raise ValueError("mapping labels must be a list of nonempty strings")
-    purpose = target.get("purpose")
-    if purpose is not None and (not isinstance(purpose, str) or not purpose or any(c in purpose for c in "\0\r\n")):
-        raise ValueError("mapping purpose must be a nonempty string or null")
-    if type(target.get("supersede")) is not bool or (target["supersede"] and not purpose):
-        raise ValueError("mapping supersede must be explicit and requires a purpose")
     image_name = target.get("image_name")
     names = target.get("accepted_image_names")
     if not isinstance(image_name, str) or not re.fullmatch(IMAGE_NAME, image_name):
         raise ValueError("mapping requires an explicit registry image name")
     if not isinstance(names, list) or not names or any(not isinstance(name, str) or not re.fullmatch(IMAGE_NAME, name) for name in names) or len(names) != len(set(names)) or image_name not in names:
         raise ValueError("accepted_image_names must include the current image name")
-    if target.get("pull_secret") is not None and (not isinstance(target["pull_secret"], str) or not target["pull_secret"]):
-        raise ValueError("mapping pull_secret must be a nonempty string or null")
     files = target.get("files")
     if not isinstance(files, list) or not files or any(not isinstance(file, dict) for file in files):
         raise ValueError("mapping has no writable paths")
@@ -108,10 +99,6 @@ def validate_target(target, environment, component):
     if any(any(c.isspace() for c in file["path"]) for file in files):
         raise ValueError("unsafe mapping path")
     structured = any(file.get("kind") == "structured" for file in files)
-    members = target.get("image_members")
-    expected_members = {"name", "tag", "pullSecretName"} if structured else set()
-    if not isinstance(members, list) or any(not isinstance(member, str) for member in members) or len(members) != len(set(members)) or set(members) != expected_members:
-        raise ValueError("mapping structured image member mismatch")
     annotations = target.get("annotation_fields")
     expected_annotations = set(CANDIDATE_ANNOTATIONS) | {"image-vcs-ref"} if structured else set()
     if not isinstance(annotations, dict) or set(annotations) != expected_annotations:
@@ -121,13 +108,13 @@ def validate_target(target, environment, component):
     if len(set(annotations.values())) != len(annotations):
         raise ValueError("duplicate annotation selector")
     for file in files:
-        if not {"path", "kind", "resource_kind", "resource_name", "fields", "count"}.issubset(file):
+        if not {"path", "kind", "resource_kind", "resource_name", "fields"}.issubset(file):
             raise ValueError("mapping file missing required fields")
         if file.get("kind") not in ("structured", "reference"):
             raise ValueError("unsupported writer kind")
         fields = file.get("fields")
-        if not isinstance(fields, list) or not fields or any(not isinstance(field, str) for field in fields) or type(file.get("count")) is not int or len(set(fields)) != file["count"] or len(fields) != file["count"]:
-            raise ValueError("mapping field/count mismatch")
+        if not isinstance(fields, list) or not fields or any(not isinstance(field, str) for field in fields) or len(set(fields)) != len(fields):
+            raise ValueError("mapping fields must be a nonempty list of unique selectors")
         resource_kind, resource_name = file.get("resource_kind"), file.get("resource_name")
         if resource_kind is None:
             if resource_name is not None or file["kind"] != "reference":
@@ -156,7 +143,7 @@ def resolve_target(targets, environment, component):
         if source_key != f"{source['environment']}/{component}" or "source_target" in source or source["repository"] != target["repository"]:
             raise ValueError("invalid production source mapping")
         if len(source["files"]) != len(target["files"]) or any(
-                (left["kind"], left["count"]) != (right["kind"], right["count"])
+                (left["kind"], len(left["fields"])) != (right["kind"], len(right["fields"]))
                 for left, right in zip(source["files"], target["files"])):
             raise ValueError("source/target writer shape mismatch")
     return target
@@ -216,16 +203,9 @@ def rewrite(text, assignments, deletions=()):
     return rendered
 
 
-def image_assignments(target, field, tag):
-    values = {"name": target["image_name"], "tag": tag, "pullSecretName": target["pull_secret"]}
-    return [(f"{field}.{member}", values[member]) for member in target["image_members"] if values[member] is not None]
-
-
-def newer(candidate, pinned):
-    if candidate == pinned:
-        return False
-    ordered = command(["sort", "-V"], text=f"{pinned}\n{candidate}\n").splitlines()
-    return ordered[-1] == candidate
+def image_assignments(field, tag):
+    # Promotion owns the tag only; name and pull secret belong to the manifest.
+    return [(f"{field}.tag", tag)]
 
 
 def candidate_documents(target, documents, candidate):
@@ -253,11 +233,8 @@ def candidate_documents(target, documents, candidate):
                 continue
             if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", tag):
                 raise ValueError("candidate requires a valid image tag")
-            if target["tag_order"] == "semver" and any(not newer(tag, image["tag"]) for image in current):
-                result[file["path"]] = text
-                continue
             for field in file["fields"]:
-                assignments.extend(image_assignments(target, field, tag))
+                assignments.extend(image_assignments(field, tag))
             assignments.extend((target["annotation_fields"][name], candidate[var]) for name, var in CANDIDATE_ANNOTATIONS.items() if candidate.get(var))
         rendered = rewrite(text, assignments)
         inspect_file(rendered, file)
@@ -278,7 +255,7 @@ def promoted_documents(target, source, documents, snapshots):
         elif any(image.get("name", target["image_name"]) not in target["accepted_image_names"] for image in current):
             raise ValueError("current image name does not match reviewed registry identity")
         _, values = inspect_file(snapshots[source_file["path"]], source_file)
-        if file["kind"] != source_file["kind"] or file["count"] != source_file["count"]:
+        if file["kind"] != source_file["kind"] or len(file["fields"]) != len(source_file["fields"]):
             raise ValueError("source/target writer shape mismatch")
         assignments, deletions = [], []
         for field, value in zip(file["fields"], values):
@@ -289,7 +266,7 @@ def promoted_documents(target, source, documents, snapshots):
                 continue
             if value.get("name", source["image_name"]) not in source["accepted_image_names"] or value.get("name", source["image_name"]) not in target["accepted_image_names"]:
                 raise ValueError("source image name does not match reviewed registry identity")
-            assignments.extend(image_assignments(target, field, value["tag"]))
+            assignments.extend(image_assignments(field, value["tag"]))
         if file["kind"] == "structured":
             for name, field in target["annotation_fields"].items():
                 selected = yq_values(snapshots[source_file["path"]], source["annotation_fields"][name])
@@ -342,11 +319,6 @@ def reconcile(args):
     for path, text in rendered.items():
         if text != documents[path]:
             safe_path(repo, path).write_text(text)
-    paths = [file["path"] for file in target["files"]]
-    # Always return the complete allowlist, including an already-desired candidate.
-    Path(args.path_result).write_text(" ".join(paths))
-    updated = bool(git("diff", "--name-only", "--", *paths))
-    Path(args.updated_result).write_text("yes" if updated else "no")
 
 
 def main():
@@ -358,8 +330,6 @@ def main():
     parser.add_argument("--component", required=True)
     parser.add_argument("--source-environment")
     parser.add_argument("--source-revision", default="HEAD")
-    parser.add_argument("--path-result", required=True)
-    parser.add_argument("--updated-result", required=True)
     args = parser.parse_args()
     try:
         reconcile(args)

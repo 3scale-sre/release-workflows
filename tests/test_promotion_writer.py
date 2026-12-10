@@ -80,11 +80,11 @@ class PromotionWriterTests(unittest.TestCase):
 
     def reconcile(self, component="service", *, environment="preview", action="candidate", revision="HEAD", candidate=None):
         args = argparse.Namespace(mapping=str(self.mapping), repository_dir=str(self.repo), environment=environment,
-                                  component=component, action=action, source_environment="preview", source_revision=revision,
-                                  path_result=str(self.directory / "paths"), updated_result=str(self.directory / "updated"))
+                                  component=component, action=action, source_environment="preview", source_revision=revision)
         with patch.dict(os.environ, candidate or {}):
             writer.reconcile(args)
-        return (self.directory / "paths").read_text().split(), (self.directory / "updated").read_text()
+        paths = [file["path"] for file in writer.resolve_target(self.targets, environment, component)["files"]]
+        return paths, "yes" if self.git("diff", "--name-only", "--", *paths) else "no"
 
     def test_dual_structured_blocks_preserve_environment_and_render(self):
         target = self.target()
@@ -176,7 +176,7 @@ class PromotionWriterTests(unittest.TestCase):
                 snapshots[source_file["path"]], [(field + ".name", source["accepted_image_names"][1])])
         result = writer.promoted_documents(target, source, self.documents(target), snapshots)
         _, images = writer.inspect_file(result[target["files"][0]["path"]], target["files"][0])
-        self.assertTrue(all(image["name"] == target["image_name"] for image in images))
+        self.assertTrue(all(image["name"] == target["image_name"] and image["tag"] == "v1.0.0" for image in images))
         snapshots[source_file["path"]] = writer.rewrite(
             snapshots[source_file["path"]], [(source_file["fields"][0] + ".name", "attacker.invalid/other")])
         with self.assertRaisesRegex(ValueError, "registry identity"):
@@ -227,15 +227,6 @@ class PromotionWriterTests(unittest.TestCase):
         self.commit("Already desired")
         self.git("push", "origin", "HEAD:release/2026")
         self.assertEqual(self.reconcile(candidate=self.candidate())[1], "no")
-
-    def test_semver_order_rejects_equal_and_older_across_both_blocks(self):
-        target = self.target()
-        target["tag_order"] = "semver"
-        documents = self.documents(target)
-        for tag in ("v0.9.9", "v1.0.0"):
-            with self.subTest(tag=tag):
-                self.assertEqual(writer.candidate_documents(target, documents, self.candidate(tag)), documents)
-        self.assertNotEqual(writer.candidate_documents(target, documents, self.candidate()), documents)
 
     def test_annotations_and_source_metadata_are_data_not_scripts(self):
         payload = '$(touch injected); `touch injected`; " | load("/etc/passwd")'
@@ -309,14 +300,12 @@ class PromotionMappingTests(unittest.TestCase):
         mutations = [lambda t: t.update(repository="invalid"), lambda t: t.update(base="--upload-pack=bad"),
                      lambda t: t.update(branch=t["base"]), lambda t: t.update(accepted_image_names=[]),
                      lambda t: t.update(accepted_image_names=["attacker.invalid/other"]),
-                     lambda t: t.update(supersede="false"), lambda t: t.update(purpose=None, supersede=True),
-                     lambda t: t.update(tag_order="script"), lambda t: t.update(image_members=["tag"]),
                      lambda t: t.update(labels="automatic"), lambda t: t.update(annotation_fields={}),
-                     lambda t: t["files"][0].update(count=1), lambda t: t["files"][0].update(kind="copy"),
+                     lambda t: t["files"][0].update(fields=[]), lambda t: t["files"][0].update(kind="copy"),
                      lambda t: t["files"][0].update(path="../outside"), lambda t: t["files"][0].update(path=".git/config"),
                      lambda t: t["files"][0].update(path="/tmp/outside"), lambda t: t["files"][0].update(path="./bad"),
-                     lambda t: t["files"][0].update(path=[]), lambda t: t["files"][0].update(fields=[".spec.image | load(\"/etc/passwd\")"], count=1),
-                     lambda t: t["files"][0].update(fields=[".metadata.annotations"], count=1),
+                     lambda t: t["files"][0].update(path=[]), lambda t: t["files"][0].update(fields=[".spec.image | load(\"/etc/passwd\")"]),
+                     lambda t: t["files"][0].update(fields=[".metadata.annotations"]),
                      lambda t: t["annotation_fields"].update({"image-url": ".spec.image"}),
                      lambda t: t.update(files=t["files"] * 2)]
         for mutate in mutations:
@@ -329,7 +318,7 @@ class PromotionMappingTests(unittest.TestCase):
         for change in (lambda targets: targets["production/service"].update(source_target="missing/service"),
                        lambda targets: targets["preview/service"].update(repository="other/config"),
                        lambda targets: targets["preview/service"].update(component="wrong"),
-                       lambda targets: targets["preview/service"]["files"][0].update(count=1),
+                       lambda targets: targets["preview/service"]["files"][0].update(fields=[".spec.primary.image"]),
                        lambda targets: targets["preview/service"].update(source_target="production/service")):
             targets = copy.deepcopy(TARGETS)
             change(targets)
@@ -338,7 +327,7 @@ class PromotionMappingTests(unittest.TestCase):
 
     def test_valid_but_incompatible_production_shape_is_rejected(self):
         targets = copy.deepcopy(TARGETS)
-        targets["preview/service"]["files"][0].update(fields=[".spec.primary.image"], count=1)
+        targets["preview/service"]["files"][0].update(fields=[".spec.primary.image"])
         with self.assertRaisesRegex(ValueError, "shape"):
             writer.resolve_target(targets, "production", "service")
 
