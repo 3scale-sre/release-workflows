@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 from base_image_selectors import expected_stream, select, split_pin
@@ -17,12 +18,61 @@ from pull_requests import assert_allowed, changed_paths, ensure_pull_request, gi
 PURPOSE = "automated/base-image-bump"
 
 
+SHARED_ADAPTERS = {"recipe-base-inputs": "recipe_base_inputs_adapter.py"}
+PIN_ID = re.compile(r"[a-z][a-z0-9_-]*\Z")
+INPUT_KEY = re.compile(r"[A-Z][A-Z0-9_]*\Z")
+
+
+def adapter_command(source, update):
+    """Resolve the declared adapter to argv and extra environment.
+
+    A consumer declares either its own executable (repository-relative, executable)
+    or a shared adapter by name. Shared adapters come from a finite allowlist next to
+    this module, are run with this interpreter, and receive only a narrow
+    `ADAPTER_CONTEXT`, so a recipe cannot name arbitrary code.
+    """
+    declared = update["adapter"]
+    if isinstance(declared, str):
+        executable = safe_path(source, declared)
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ValueError("update adapter must be a repository-relative executable file")
+        return [str(executable)], {}
+    if not isinstance(declared, dict):
+        raise ValueError("update adapter must be a path or a shared adapter object")
+    unknown = set(declared) - {"shared", "recipe", "inputs", "variant"}
+    if unknown:
+        raise ValueError(f"shared adapter has unsupported fields: {sorted(unknown)}")
+    name = declared.get("shared")
+    script = SHARED_ADAPTERS.get(name) if isinstance(name, str) else None
+    if script is None:
+        raise ValueError("adapter.shared must name a supported shared adapter")
+    recipe = declared.get("recipe")
+    if not isinstance(recipe, str) or recipe not in update["files"]:
+        raise ValueError("shared adapter recipe must be one of the update's declared files")
+    safe_path(source, recipe)
+    inputs = declared.get("inputs")
+    if (not isinstance(inputs, dict) or not inputs
+            or any(not isinstance(pin, str) or not PIN_ID.fullmatch(pin)
+                   or not isinstance(key, str) or not INPUT_KEY.fullmatch(key) for pin, key in inputs.items())
+            or len(set(inputs.values())) != len(inputs)):
+        raise ValueError("shared adapter inputs must be unique pin-to-INPUT_KEY mappings")
+    selector_pins = [rule.get("pin") for rule in update["selector"].get("pins") or [] if isinstance(rule, dict)]
+    if update["selector"].get("type") == "base-inputs" and sorted(selector_pins) != sorted(inputs):
+        raise ValueError("shared adapter inputs must map exactly the selector pins")
+    context = {"recipe": recipe, "inputs": inputs}
+    variant = declared.get("variant")
+    if variant is not None:
+        if not isinstance(variant, str) or not variant:
+            raise ValueError("shared adapter variant must be a nonempty string")
+        context["variant"] = variant
+    return [sys.executable, str(Path(__file__).with_name(script))], {"ADAPTER_CONTEXT": json.dumps(context)}
+
+
 def adapter(source, update, operation, pins=None):
-    executable = safe_path(source, update["adapter"])
-    if not executable.is_file() or not os.access(executable, os.X_OK):
-        raise ValueError("update adapter must be a repository-relative executable file")
+    command, extra_environment = adapter_command(source, update)
     payload = {"schema_version": 1, "pins": pins} if pins is not None else None
-    result = subprocess.run([str(executable), operation], cwd=source,
+    result = subprocess.run([*command, operation], cwd=source,
+                            env=dict(os.environ, **extra_environment),
                             input=json.dumps(payload) if payload is not None else "",
                             check=True, text=True, capture_output=True)
     assert_allowed(source, update["files"], include_ignored=True)

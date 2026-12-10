@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from base_image_bump import bump
+from base_image_bump import adapter_command, bump
 
 UBI_BUILDER = "registry.access.redhat.com/ubi9/ubi"
 UBI_RUNTIME = "registry.access.redhat.com/ubi9/ubi-minimal"
@@ -191,6 +191,57 @@ class BaseImageBumpTests(unittest.TestCase):
         self.commit_recipe()
         with self.assertRaisesRegex(ValueError, "update.stream"):
             self.run_bump()
+
+    def shared_adapter_recipe(self, **overrides):
+        """Declare the shared recipe adapter; no per-repository adapter file exists."""
+        update = {"id": "base-images", "stream": "1.26",
+                  "selector": {"type": "base-inputs", "pins": [
+                      {"pin": "builder", "repository": self.repo, "mode": "tag-line", "line": "1.26"}]},
+                  "adapter": {"shared": "recipe-base-inputs", "recipe": "recipe.json",
+                              "inputs": {"builder": "BUILDER_IMAGE"}},
+                  "files": ["recipe.json"]}
+        update.update(overrides)
+        self.recipe = {"schema_version": 1, "producer": "acpm", "source_paths": ["pins.json"], "updates": [update],
+                       "images": [{"variant": "acpm", "repository": "quay.io/example/acpm", "context": ".",
+                                   "dockerfile": "Dockerfile", "platforms": ["linux/amd64"], "build_args": {},
+                                   "base_inputs": {"BUILDER_IMAGE": self.pins["builder"]},
+                                   "checks": [["true"]], "ownership": {"owner": "team-sre"}}]}
+        self.commit_recipe()
+        return update
+
+    def test_shared_adapter_applies_selected_pins_without_consumer_code(self):
+        self.pins = {"builder": f"{self.repo}:1.26@{digest('a')}"}
+        self.registry.listings[self.repo] = ["1.26", "1.26.9"]
+        self.registry.digests[self.repo, "1.26"] = digest("a")
+        self.registry.digests[self.repo, "1.26.9"] = digest("b")
+        self.shared_adapter_recipe()
+        proposal = self.run_bump(update_id="base-images")["proposals"][0]
+        self.assertEqual(proposal["pins"]["builder"], f"{self.repo}:1.26.9@{digest('b')}")
+        selected = json.loads(self.git("show", f"refs/remotes/origin/{proposal['head']}:recipe.json"))
+        self.assertEqual(selected["images"][0]["base_inputs"]["BUILDER_IMAGE"], proposal["pins"]["builder"])
+        self.assertEqual(selected["images"][0]["base_inputs"], {"BUILDER_IMAGE": proposal["pins"]["builder"]})
+        changed = self.git("diff", "--name-only", "main", f"refs/remotes/origin/{proposal['head']}").splitlines()
+        self.assertEqual(set(changed), {"recipe.json"})
+        self.assertFalse((self.source / ".github/scripts").exists())
+
+    def test_shared_adapter_declarations_are_validated_before_any_git_write(self):
+        cases = [
+            ({"shared": "unknown-adapter", "recipe": "recipe.json", "inputs": {"builder": "BUILDER_IMAGE"}},
+             "supported shared adapter"),
+            ({"shared": "recipe-base-inputs", "recipe": "pins.json", "inputs": {"builder": "BUILDER_IMAGE"}},
+             "declared files"),
+            ({"shared": "recipe-base-inputs", "recipe": "recipe.json", "inputs": {"runtime": "RUNTIME_IMAGE"}},
+             "exactly the selector pins"),
+            ({"shared": "recipe-base-inputs", "recipe": "recipe.json", "inputs": {"builder": "builder"}},
+             "pin-to-INPUT_KEY"),
+            ({"shared": "recipe-base-inputs", "recipe": "recipe.json", "inputs": {"builder": "BUILDER_IMAGE"},
+              "script": "evil.sh"}, "unsupported fields"),
+        ]
+        for adapter, message in cases:
+            with self.subTest(adapter=adapter), self.assertRaisesRegex(ValueError, message):
+                adapter_command(self.source, {"adapter": adapter, "files": ["recipe.json"],
+                                              "selector": {"type": "base-inputs",
+                                                           "pins": [{"pin": "builder"}]}})
 
     def test_distinct_update_ids_preserve_independent_prs_and_branches(self):
         first = self.recipe["updates"][0]
