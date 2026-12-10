@@ -25,7 +25,8 @@
       "image_name": "registry.example/runtime",
       "accepted_image_names": [
         "registry.example/runtime"
-      ]
+      ],
+      "tag_order": "none"
     },
     "preview/multi": {
       "repository": "example/runtime",
@@ -78,7 +79,8 @@
       "image_name": "registry.example/runtime",
       "accepted_image_names": [
         "registry.example/runtime"
-      ]
+      ],
+      "tag_order": "none"
     },
     "production/multi": {
       "repository": "example/runtime",
@@ -129,7 +131,8 @@
       "image_name": "registry.example/runtime",
       "accepted_image_names": [
         "registry.example/runtime"
-      ]
+      ],
+      "tag_order": "none"
     },
     "preview/manual": {
       "repository": "example/runtime",
@@ -153,7 +156,8 @@
       "image_name": "registry.example/runtime",
       "accepted_image_names": [
         "registry.example/runtime"
-      ]
+      ],
+      "tag_order": "none"
     }
   }
 }

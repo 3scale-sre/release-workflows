@@ -70,7 +70,7 @@ def validate_target(target, environment, component):
     if not isinstance(target, dict) or target.get("environment") != environment or target.get("component") != component:
         raise ValueError("mapping target identity mismatch")
     required = {"repository", "base", "branch", "labels", "image_name",
-                "accepted_image_names", "files", "annotation_fields"}
+                "accepted_image_names", "tag_order", "files", "annotation_fields"}
     if not required.issubset(target):
         raise ValueError(f"mapping target missing fields: {sorted(required - target.keys())}")
     if not isinstance(target.get("repository"), str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target["repository"]):
@@ -81,6 +81,8 @@ def validate_target(target, environment, component):
         command(["git", "check-ref-format", "--branch", ref])
     if target["base"] == target["branch"]:
         raise ValueError("mapping base and branch must differ")
+    if target.get("tag_order") not in ("none", "semver"):
+        raise ValueError("unsupported candidate ordering policy")
     labels = target.get("labels")
     if not isinstance(labels, list) or any(not isinstance(label, str) or not label or any(c in label for c in "\0\r\n") for label in labels):
         raise ValueError("mapping labels must be a list of nonempty strings")
@@ -208,6 +210,13 @@ def image_assignments(field, tag):
     return [(f"{field}.tag", tag)]
 
 
+def newer(candidate, pinned):
+    if candidate == pinned:
+        return False
+    ordered = command(["sort", "-V"], text=f"{pinned}\n{candidate}\n").splitlines()
+    return ordered[-1] == candidate
+
+
 def candidate_documents(target, documents, candidate):
     if candidate.get("IMAGE_NAME") not in (None, "", "null", target["image_name"]):
         raise ValueError("candidate image name does not match reviewed registry identity")
@@ -233,6 +242,11 @@ def candidate_documents(target, documents, candidate):
                 continue
             if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", tag):
                 raise ValueError("candidate requires a valid image tag")
+            # Downgrade/no-op guard: with semver ordering the candidate must sort strictly
+            # above every pinned block, otherwise the file (annotations included) is untouched.
+            if target["tag_order"] == "semver" and any(not newer(tag, image["tag"]) for image in current):
+                result[file["path"]] = text
+                continue
             for field in file["fields"]:
                 assignments.extend(image_assignments(field, tag))
             assignments.extend((target["annotation_fields"][name], candidate[var]) for name, var in CANDIDATE_ANNOTATIONS.items() if candidate.get(var))

@@ -227,8 +227,11 @@ the shared helper does not guess their stream from a broad branch prefix.
 
 Consumers own the live `targets.json`: repositories, base/head branches, exact
 files and selectors, accepted image names (including any legacy aliases),
-annotation selectors, source/target relationships and labels. This repository
-owns execution:
+annotation selectors, source/target relationships, labels and `tag_order`
+(`none` or `semver`). With `semver` the candidate writer leaves a file untouched,
+annotations included, unless the candidate tag sorts strictly above every pinned
+block (`sort -V`): an equal or older tag is a no-op, so a poller cannot re-propose
+the pinned release or downgrade it. This repository owns execution:
 
 - `scripts/promotion_writer.py candidate` fetches the configured fresh base and
   changes only configured image fields and metadata.
@@ -260,7 +263,7 @@ and removed afterward. `--body` defaults to `PR_BODY`; `--hold` defaults to `no`
 Use `--sign false` only when signing is intentionally disabled by the caller.
 
 The mapping is version 1 and every target declares `accepted_image_names`
-(including `image_name`). See
+(including `image_name`) and `tag_order`. See
 [`tests/fixtures/promotion`](tests/fixtures/promotion) for a synthetic mapping
 covering structured, full-reference, JSON-patch, multi-file and source-promotion
 shapes. Selectors are finite literal object paths or supported JSON-patch
