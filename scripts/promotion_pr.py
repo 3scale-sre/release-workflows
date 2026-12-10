@@ -34,6 +34,36 @@ def environment(values):
                 os.environ[key] = value
 
 
+HOLD_REASON_LIMIT = 200
+
+
+def hold_reason(source, target):
+    """Return the declared reason when this target carries a promotion hold marker.
+
+    A marker pauses publication: nothing is committed, pushed, or proposed, and the
+    reason is reported instead. An unreadable or incomplete marker fails closed, so a
+    malformed file can never silently resume promotion.
+    """
+    marker = target.get("hold_marker")
+    if marker is None:
+        return None
+    original = Path(source) / marker
+    if not original.exists() and not original.is_symlink():
+        return None
+    if original.is_symlink() or not original.is_file():
+        raise ValueError(f"hold marker {marker} must be a regular file")
+    try:
+        document = json.loads(safe_path(source, marker).read_text())
+    except (OSError, ValueError) as error:
+        raise ValueError(f"hold marker {marker} must be readable JSON") from error
+    if not isinstance(document, dict):
+        raise ValueError(f"hold marker {marker} must be a JSON object")
+    reason = document.get("reason")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > HOLD_REASON_LIMIT or any(c in reason for c in "\0\r\n"):
+        raise ValueError(f"hold marker {marker} requires a single-line reason of at most {HOLD_REASON_LIMIT} characters")
+    return reason.strip()
+
+
 @contextmanager
 def signing(source, credentials, temporary, enabled):
     if not enabled:
@@ -66,10 +96,17 @@ def publish(args):
         safe_path(source, name)
     if args.sign not in ("true", "false") or args.hold not in ("yes", "no"):
         raise ValueError("sign must be true or false and hold must be yes or no")
+    reason = hold_reason(source, target)
     author = Path(args.author_dir)
     token = (author / "github_personal_access_token").read_text().strip()
     robot = (author / "github_username").read_text().strip()
     email = (author / "github_email").read_text().strip()
+    if reason is not None:
+        with environment({"GH_TOKEN": token}):
+            held_pull_requests = pull_requests.hold_promotion_pull_requests(
+                repository=target["repository"], base=target["base"], head=target["branch"], robot=robot)
+        return {"status": "held", "marker": target["hold_marker"], "reason": reason,
+                "head": target["branch"], "held_pull_requests": held_pull_requests}
     run("git", "config", "--global", "--add", "safe.directory", str(source))
     with tempfile.TemporaryDirectory(prefix="promotion-pr-") as temporary:
         temporary = Path(temporary).resolve()

@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from pull_requests import ensure_pull_request, GitHub
+from pull_requests import ensure_pull_request, hold_promotion_pull_requests, GitHub
 
 REPOSITORY = "example/producer"
 PURPOSE = "automated/base-image-bump"
@@ -313,6 +313,35 @@ class GitHubBoundaryTests(unittest.TestCase):
                 github.pulls("main")
         self.assertEqual(call.call_count, 1)
         self.assertIn(f"repos/{REPOSITORY}/pulls?", call.call_args.args[0][-1])
+
+
+class PromotionHoldTests(unittest.TestCase):
+    def setUp(self):
+        self.github = FakeGitHub()
+        self.head = "promotion/preview/service"
+
+    def hold(self, github=None):
+        return hold_promotion_pull_requests(repository=REPOSITORY, base="main", head=self.head,
+                                            robot="robot", github=github or self.github)
+
+    def test_open_robot_review_is_blocked_and_a_second_run_is_a_noop(self):
+        self.github.rows.append(pull(4, self.head))
+        self.github.rows.append(pull(5, "promotion/other"))
+        self.github.rows.append(pull(6, self.head, robot="human-reviewer"))
+        self.assertEqual(self.hold(), [4])
+        blocked = next(row for row in self.github.rows if row["number"] == 4)
+        self.assertIn({"name": "do-not-merge/hold"}, blocked["labels"])
+        self.assertNotIn({"name": "do-not-merge/hold"},
+                         next(row for row in self.github.rows if row["number"] == 6)["labels"])
+        self.assertEqual(self.github.events, ["list", "labels"])
+        self.assertEqual(self.hold(), [])
+
+    def test_absent_hold_label_is_reported_instead_of_silently_ignored(self):
+        self.github.available_labels.clear()
+        self.github.rows.append(pull(4, self.head))
+        with self.assertRaisesRegex(ValueError, "missing labels"):
+            self.hold()
+        self.assertNotIn({"name": "do-not-merge/hold"}, self.github.rows[0]["labels"])
 
 
 if __name__ == "__main__":

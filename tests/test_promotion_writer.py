@@ -330,6 +330,14 @@ class PromotionMappingTests(unittest.TestCase):
             with self.subTest(mutation=mutate), self.assertRaises((ValueError, subprocess.CalledProcessError)):
                 writer.resolve_target(targets, "preview", "service")
 
+    def test_hold_marker_must_be_a_distinct_safe_path(self):
+        for marker in ("/absolute/hold.json", "../hold.json", ".git/hold.json",
+                       "environments/preview/service.yaml", "environments/pre view/hold.json", 7, []):
+            targets = copy.deepcopy(TARGETS)
+            targets["preview/service"]["hold_marker"] = marker
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                writer.resolve_target(targets, "preview", "service")
+
     def test_production_source_mapping_is_validated(self):
         for change in (lambda targets: targets["production/service"].update(source_target="missing/service"),
                        lambda targets: targets["preview/service"].update(repository="other/config"),

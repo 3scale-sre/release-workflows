@@ -277,6 +277,31 @@ kubectl/Kustomize, and `gh`; signing also needs GPG. Consumers retain only
 runtime wiring, their live mapping, and integration checks against their actual
 manifests. Shared tests do not read a sibling consumer checkout.
 
+### Promotion holds
+
+A target MAY declare `hold_marker`, a repository-relative path that lives in the
+target repository next to its pins. When that file exists at the target's fresh
+base, the PR adapter publishes nothing: no stage, commit, push, or pull request.
+It reports
+`{"status": "held", "marker": ..., "reason": ..., "head": ..., "held_pull_requests": [...]}`
+instead, and the TaskRun stays green so the reason is visible where the poller
+ran. Every open robot pull request for that head/base receives
+`do-not-merge/hold`; none is closed or rewritten, so a review opened before the
+hold keeps its diff.
+
+The marker is a JSON object with a required `reason` (single line, at most 200
+characters) that is echoed in the run output; `since` and `by` are free-form
+convenience fields. An unreadable marker, a non-object, or a missing or
+oversized reason fails the run instead of resuming promotion, so a typo can
+never silently re-enable a held target.
+
+This is the sanctioned rollback lever: add the marker, then move the human image
+pin, so discovery cannot re-propose the reverted candidate while the revert is
+being reviewed. Resuming means deleting the marker; nothing needs a cluster-side
+pause flag. `hold_marker` must not be one of the target's writable files, so a
+generated promotion pull request can never add or remove its own hold, and the
+hold applies to both candidate and production publication for that target key.
+
 Run the behavioral suite with `python3 -m unittest discover -s tests -v`.
 The shared runtime smoke uses public Soyuz and local bare Git/fake GitHub,
 without network, cluster access, registry writes, or credentials:

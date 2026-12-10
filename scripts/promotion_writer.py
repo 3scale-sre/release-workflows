@@ -100,6 +100,13 @@ def validate_target(target, environment, component):
     validate_paths([file.get("path") for file in files])
     if any(any(c.isspace() for c in file["path"]) for file in files):
         raise ValueError("unsafe mapping path")
+    marker = target.get("hold_marker")
+    if marker is not None:
+        if not isinstance(marker, str) or any(c.isspace() for c in marker):
+            raise ValueError("hold_marker must be a repository-relative path without whitespace")
+        validate_paths([marker])
+        if marker in {file["path"] for file in files}:
+            raise ValueError("hold_marker must not be a writable promotion file")
     structured = any(file.get("kind") == "structured" for file in files)
     annotations = target.get("annotation_fields")
     expected_annotations = set(CANDIDATE_ANNOTATIONS) | {"image-vcs-ref"} if structured else set()
