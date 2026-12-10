@@ -113,10 +113,10 @@ def hold_promotion_pull_requests(*, repository, base, head, robot,
                                  label="do-not-merge/hold", github=None):
     """Block every open robot pull request for an explicit head/base.
 
-    A declared promotion hold stops new publication. A review opened before the hold
+    A suspended target stops new publication. A review opened before the suspension
     took effect is not closed or rewritten: the hold label is only added, so the
-    existing diff stays reviewable and Tideless/manual merging stays blocked until a
-    human removes it. Returns the numbers that received the label.
+    existing diff stays reviewable and merging stays blocked until a human removes
+    it. Returns the numbers that received the label.
     """
     github = github or GitHub(repository)
     pending = [pull["number"] for pull in github.pulls(base)

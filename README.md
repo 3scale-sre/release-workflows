@@ -277,30 +277,30 @@ kubectl/Kustomize, and `gh`; signing also needs GPG. Consumers retain only
 runtime wiring, their live mapping, and integration checks against their actual
 manifests. Shared tests do not read a sibling consumer checkout.
 
-### Promotion holds
+### Suspended targets
 
-A target MAY declare `hold_marker`, a repository-relative path that lives in the
-target repository next to its pins. When that file exists at the target's fresh
-base, the PR adapter publishes nothing: no stage, commit, push, or pull request.
-It reports
-`{"status": "held", "marker": ..., "reason": ..., "head": ..., "held_pull_requests": [...]}`
-instead, and the TaskRun stays green so the reason is visible where the poller
-ran. Every open robot pull request for that head/base receives
-`do-not-merge/hold`; none is closed or rewritten, so a review opened before the
-hold keeps its diff.
+A target MAY declare `"suspended": true`. The field is optional and defaults to
+`false`; it must be a JSON boolean, so `"true"`, `1` and `"yes"` are config
+errors rather than "enabled". While it is set, the PR adapter publishes nothing
+for that target: no stage, commit, push, or pull request. It reports
+`{"status": "suspended", "head": ..., "held_pull_requests": [...]}` and exits 0,
+so the TaskRun stays green and the state is visible where the poller ran. Every
+open robot pull request for that head/base receives `do-not-merge/hold`; none is
+closed or rewritten, so a review opened before the suspension keeps its diff,
+and none can merge while the target is suspended.
 
-The marker is a JSON object with a required `reason` (single line, at most 200
-characters) that is echoed in the run output; `since` and `by` are free-form
-convenience fields. An unreadable marker, a non-object, or a missing or
-oversized reason fails the run instead of resuming promotion, so a typo can
-never silently re-enable a held target.
+This is the rollback lever. Suspending a target, then moving the human image pin,
+stops discovery from re-proposing the reverted-away candidate; deleting the field
+resumes promotion. Do not pause a poller with CronJob `spec.suspend`: that value
+is not recorded in git and the next sync of the owning application restores the
+manifest.
 
-This is the sanctioned rollback lever: add the marker, then move the human image
-pin, so discovery cannot re-propose the reverted candidate while the revert is
-being reviewed. Resuming means deleting the marker; nothing needs a cluster-side
-pause flag. `hold_marker` must not be one of the target's writable files, so a
-generated promotion pull request can never add or remove its own hold, and the
-hold applies to both candidate and production publication for that target key.
+The mapping is the live configuration, so the pause takes effect when the
+consumer's ConfigMap carrying it is synced. Suspend first and let one poller run
+report `suspended` before moving the pin: a run that started before the sync
+still publishes, and an unattended merge path will take that proposal.
+Suspension applies to candidate and production publication for that target key;
+it does not block a human-authored pin change.
 
 Run the behavioral suite with `python3 -m unittest discover -s tests -v`.
 The shared runtime smoke uses public Soyuz and local bare Git/fake GitHub,

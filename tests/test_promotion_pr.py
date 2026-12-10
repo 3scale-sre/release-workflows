@@ -69,14 +69,12 @@ class PromotionPRTests(unittest.TestCase):
                     adapter.publish(args)
             helper.assert_not_called()
 
-    def hold_marker(self, document="{\"reason\": \"candidate regressed\"}\n"):
-        path = self.source / "environments/preview/hold.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(document)
-        return path
+    def suspend(self, value=True):
+        self.config["targets"]["preview/service"]["suspended"] = value
+        self.mapping.write_text(json.dumps(self.config))
 
-    def test_declared_hold_marker_blocks_publication_and_reports_reason(self):
-        self.hold_marker()
+    def test_suspended_target_publishes_nothing_and_holds_open_reviews(self):
+        self.suspend()
         with patch.dict(os.environ, {"GH_TOKEN": "previous-token"}), \
                 patch.object(adapter.pull_requests, "ensure_pull_request") as helper, \
                 patch.object(adapter.pull_requests, "hold_promotion_pull_requests", return_value=[7]) as blocked:
@@ -86,30 +84,23 @@ class PromotionPRTests(unittest.TestCase):
         blocked.assert_called_once_with(repository="widget-company/environment-config",
                                         base="release/2026", head="promotion/preview/service",
                                         robot="fixture-robot")
-        self.assertEqual(result, {"status": "held", "marker": "environments/preview/hold.json",
-                                  "reason": "candidate regressed", "head": "promotion/preview/service",
+        self.assertEqual(result, {"status": "suspended", "head": "promotion/preview/service",
                                   "held_pull_requests": [7]})
 
-    def test_hold_marker_fails_closed_when_unreadable_or_incomplete(self):
-        cases = {"{not json": "readable JSON", "[]": "JSON object", "{}": "single-line reason",
-                 '{"reason": ""}': "single-line reason", '{"reason": "two\\nlines"}': "single-line reason",
-                 '{"reason": "' + "x" * 201 + '"}': "single-line reason"}
-        for document, message in cases.items():
-            with self.subTest(document=document[:20]):
-                self.hold_marker(document)
+    def test_suspended_false_still_publishes(self):
+        self.suspend(False)
+        with patch.object(adapter.pull_requests, "ensure_pull_request", return_value={"status": "noop"}) as helper:
+            self.assertEqual(adapter.publish(self.args), {"status": "noop"})
+        helper.assert_called_once()
+
+    def test_non_boolean_suspended_is_rejected(self):
+        for value in ("true", "yes", 1, 0, None, []):
+            with self.subTest(value=value):
+                self.suspend(value)
                 with patch.object(adapter.pull_requests, "ensure_pull_request") as helper, \
-                        self.assertRaisesRegex(ValueError, message):
+                        self.assertRaisesRegex(ValueError, "suspended must be a boolean"):
                     adapter.publish(self.args)
                 helper.assert_not_called()
-
-    def test_hold_marker_symlink_is_rejected_not_followed(self):
-        path = self.source / "environments/preview/hold.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.symlink_to(self.root / "outside.json")
-        with patch.object(adapter.pull_requests, "ensure_pull_request") as helper, \
-                self.assertRaisesRegex(ValueError, "regular file"):
-            adapter.publish(self.args)
-        helper.assert_not_called()
 
     def test_symlink_cannot_send_helper_outside_repository(self):
         target = self.config["targets"]["preview/service"]
