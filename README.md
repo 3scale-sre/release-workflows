@@ -150,6 +150,14 @@ from the fetched target base, not a potentially stale caller checkout:
   and must not mutate source.
 - `<adapter> apply` receives `{"schema_version":1,"pins":{...}}` on stdin,
   applies exactly those selected values, and emits the same read-result shape.
+- `adapter` is either a repository-relative executable (the contract above) or a
+  shared adapter object: `{"shared": "recipe-base-inputs", "recipe": "<declared
+  file>", "inputs": {"<pin>": "<INPUT_KEY>"}, "variant": "<optional>"}`. Shared
+  adapters come from a finite allowlist next to this module, run with the shared
+  interpreter, and receive only that narrow context, so a recipe cannot name
+  arbitrary code. `recipe-base-inputs` edits `images[].base_inputs` in place, one
+  line per changed input, selecting the image by `variant` when the recipe declares
+  more than one, and refuses a pin that is not in its canonical form.
 - `files` must equal the recipe allowlist. Pin IDs are lowercase tokens; values
   are full `registry/repository:tag@sha256:...` references. Every changed file,
   including ignored new files in the temporary adapter worktree, must be allowed.
