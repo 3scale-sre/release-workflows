@@ -419,9 +419,18 @@ complete catalog the next alpha `replaces` the stable head and switching a
 subscription from `stable` to `alpha` follows it. Do not rely on that alone:
 
 * Give the alpha entry a `skipRange` covering the stable line it should be
-  reachable from (for example `>=0.9.0 <0.9.3`). The switch then resolves to a
-  single InstallPlan for the channel head instead of walking intermediate entries,
-  and it keeps working if the channel history is ever incomplete.
+  reachable from, and **bound it by the last stable release, not by the version
+  being released**: `>=0.9.0 <=0.9.2`, never `>=0.9.0 <0.9.3`. Semver sorts
+  `0.9.3-alpha.N` below `0.9.3`, so `<0.9.3` also makes the alpha installable from
+  a *later alpha of the same version*; combined with `alpha.2 replaces alpha.1`
+  that is a cycle, and OLM resolves it by marking both CSVs `Replacing`/
+  `BeingReplaced` and failing the subscription with `ConstraintsNotSatisfiable`.
+  The switch then resolves to a single InstallPlan for the channel head instead of
+  walking intermediate entries, and it keeps working if the channel history is
+  ever incomplete.
+* A cycle needs at least two alphas in the channel, so it is invisible while only
+  one exists: a throwaway-cluster test has to run against a catalog that already
+  contains the second release, not just the one being onboarded.
 * Exercise the switch on a throwaway cluster before touching a real subscription.
   With no edge OLM does **not** fail loudly: the subscription keeps its
   `installedCSV`, creates no InstallPlan and reports no condition, so the
