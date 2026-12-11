@@ -144,6 +144,35 @@
         }
       ],
       "tag_order": "semver"
+    },
+    "preview/pins": {
+      "repository": "widget-company/environment-config",
+      "base": "release/2026",
+      "branch": "promotion/preview/pins",
+      "environment": "preview",
+      "component": "pins",
+      "labels": [
+        "automation/images"
+      ],
+      "annotation_fields": {},
+      "files": [
+        {
+          "path": "environments/preview/pins.yaml",
+          "kind": "scalar",
+          "value": "tag",
+          "resource_kind": "ConfigMap",
+          "resource_name": "pipeline-pins",
+          "fields": [
+            ".data.service-tag"
+          ]
+        }
+      ],
+      "image_name": "registry.example/team/service",
+      "accepted_image_names": [
+        "registry.example/team/service",
+        "legacy.example/team/service"
+      ],
+      "tag_order": "semver"
     }
   }
 }

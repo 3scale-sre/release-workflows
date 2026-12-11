@@ -244,6 +244,14 @@ annotations included, unless the candidate tag sorts strictly above every pinned
 block (`sort -V`): an equal or older tag is a no-op, so a poller cannot re-propose
 the pinned release or downgrade it. This repository owns execution:
 
+- A mapping file entry declares `kind`: `structured` (an image block with `tag`,
+  `name`, `pullSecretName`), `reference` (a JSON-patch array holding one full
+  digest-pinned reference per field), or `scalar` (a plain string field in a
+  resource, such as a ConfigMap entry or a Deployment `image`). A `scalar` entry also
+  declares `value`, either `tag` (written from `IMAGE_TAG`, semver ordering applies
+  when the target says so) or `reference` (written from a digest-pinned
+  `IMAGE_REFERENCE` and validated against `accepted_image_names`). This is how a
+  centralized pin ConfigMap is updated without a per-consumer writer.
 - `scripts/promotion_writer.py candidate` fetches the configured fresh base and
   changes only configured image fields and metadata.
 - `scripts/promotion_writer.py promote` snapshots the explicitly selected source

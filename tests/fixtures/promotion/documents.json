@@ -132,5 +132,16 @@
       "path": "/spec/unrelated",
       "value": "preserve"
     }
-  ]
+  ],
+  "environments/preview/pins.yaml": {
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {
+      "name": "pipeline-pins"
+    },
+    "data": {
+      "service-tag": "v1.0.0",
+      "unrelated": "keep-me"
+    }
+  }
 }

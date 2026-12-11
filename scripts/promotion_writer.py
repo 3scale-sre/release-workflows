@@ -116,8 +116,13 @@ def validate_target(target, environment, component):
     for file in files:
         if not {"path", "kind", "resource_kind", "resource_name", "fields"}.issubset(file):
             raise ValueError("mapping file missing required fields")
-        if file.get("kind") not in ("structured", "reference"):
+        if file.get("kind") not in ("structured", "reference", "scalar"):
             raise ValueError("unsupported writer kind")
+        if file["kind"] == "scalar":
+            if file.get("value") not in ("tag", "reference"):
+                raise ValueError("the scalar writer requires value to be tag or reference")
+        elif "value" in file:
+            raise ValueError("only the scalar writer accepts a value mode")
         fields = file.get("fields")
         if not isinstance(fields, list) or not fields or any(not isinstance(field, str) for field in fields) or len(set(fields)) != len(fields):
             raise ValueError("mapping fields must be a nonempty list of unique selectors")
@@ -129,8 +134,13 @@ def validate_target(target, environment, component):
             raise ValueError("mapping requires resource kind and name")
         for field in fields:
             validate_selector(field, patch=resource_kind is None)
-            if resource_kind is not None and not field.startswith(".spec."):
-                raise ValueError("image fields must be within resource spec")
+            if resource_kind is None:
+                continue
+            # Structured image blocks live in a spec; a scalar pin can also be a
+            # mapping entry, which is where ConfigMap-held references live.
+            prefix = (".spec.", ".data.") if file["kind"] == "scalar" else (".spec.",)
+            if not field.startswith(prefix):
+                raise ValueError("image fields must be within the resource spec or data")
     return target
 
 
@@ -236,6 +246,28 @@ def candidate_documents(target, documents, candidate):
             for old in current:
                 validate_reference(old, target["accepted_image_names"])
             assignments.extend((field, reference) for field in file["fields"])
+        elif file["kind"] == "scalar":
+            if file["value"] == "reference":
+                reference = candidate.get("IMAGE_REFERENCE", "")
+                if not re.fullmatch(re.escape(target["image_name"]) + r"@sha256:[0-9a-f]{64}", reference):
+                    raise ValueError("candidate must be a digest pinned reference in the reviewed registry")
+                for old in current:
+                    validate_reference(old, target["accepted_image_names"])
+                assignments.extend((field, reference) for field in file["fields"])
+            else:
+                tag = candidate.get("IMAGE_TAG", "")
+                if not tag and not candidate.get("IMAGE_DIGEST"):
+                    result[file["path"]] = text
+                    continue
+                if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", tag):
+                    raise ValueError("candidate requires a valid image tag")
+                # A scalar pin is the bare tag here; anything else is a mapping error.
+                if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", old) for old in current):
+                    raise ValueError("a scalar tag pin must hold a bare image tag")
+                if target["tag_order"] == "semver" and any(not newer(tag, old) for old in current):
+                    result[file["path"]] = text
+                    continue
+                assignments.extend((field, tag) for field in file["fields"])
         else:
             for image in current:
                 if image.get("name", target["image_name"]) not in target["accepted_image_names"]:
@@ -270,6 +302,12 @@ def promoted_documents(target, source, documents, snapshots):
         if file["kind"] == "reference":
             for value in current:
                 validate_reference(value, target["accepted_image_names"])
+        elif file["kind"] == "scalar" and file["value"] == "reference":
+            for value in current:
+                validate_reference(value, target["accepted_image_names"])
+        elif file["kind"] == "scalar":
+            if any(not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", value) for value in current):
+                raise ValueError("a scalar tag pin must hold a bare image tag")
         elif any(image.get("name", target["image_name"]) not in target["accepted_image_names"] for image in current):
             raise ValueError("current image name does not match reviewed registry identity")
         _, values = inspect_file(snapshots[source_file["path"]], source_file)
@@ -280,6 +318,14 @@ def promoted_documents(target, source, documents, snapshots):
             if file["kind"] == "reference":
                 validate_reference(value, source["accepted_image_names"])
                 validate_reference(value, target["accepted_image_names"])
+                assignments.append((field, value))
+                continue
+            if file["kind"] == "scalar":
+                if file["value"] == "reference":
+                    validate_reference(value, source["accepted_image_names"])
+                    validate_reference(value, target["accepted_image_names"])
+                elif not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", value):
+                    raise ValueError("a scalar tag pin must hold a bare image tag")
                 assignments.append((field, value))
                 continue
             if value.get("name", source["image_name"]) not in source["accepted_image_names"] or value.get("name", source["image_name"]) not in target["accepted_image_names"]:
