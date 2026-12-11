@@ -414,27 +414,35 @@ Publication proceeds through durable checkpoints:
 
 ### Channel migration
 
-Stable releases are appended to both the alpha and stable channels, so in a
-complete catalog the next alpha `replaces` the stable head and switching a
-subscription from `stable` to `alpha` follows it. Do not rely on that alone:
+Both channels must form a **contiguous `replaces` chain**, and stable releases are
+appended to both, so the alpha head always has a path from the stable head. That
+chain is all a `stable` → `alpha` channel switch needs: the subscription follows
+`replaces` from its installed version into and along the alpha line. `skipRange`
+is not required for this and is the wrong tool to repair a gap.
 
-* Give the alpha entry a `skipRange` covering the stable line it should be
-  reachable from, and **bound it by the last stable release, not by the version
-  being released**: `>=0.9.0 <=0.9.2`, never `>=0.9.0 <0.9.3`. Semver sorts
-  `0.9.3-alpha.N` below `0.9.3`, so `<0.9.3` also makes the alpha installable from
-  a *later alpha of the same version*; combined with `alpha.2 replaces alpha.1`
-  that is a cycle, and OLM resolves it by marking both CSVs `Replacing`/
-  `BeingReplaced` and failing the subscription with `ConstraintsNotSatisfiable`.
-  The switch then resolves to a single InstallPlan for the channel head instead of
-  walking intermediate entries, and it keeps working if the channel history is
-  ever incomplete.
-* A cycle needs at least two alphas in the channel, so it is invisible while only
-  one exists: a throwaway-cluster test has to run against a catalog that already
-  contains the second release, not just the one being onboarded.
-* Exercise the switch on a throwaway cluster before touching a real subscription.
-  With no edge OLM does **not** fail loudly: the subscription keeps its
-  `installedCSV`, creates no InstallPlan and reports no condition, so the
-  migration looks applied while nothing moves.
+Prefer restoring a missing release over widening the graph:
+
+* A `skipRange` that spans several versions lets OLM jump over intermediate
+  releases — `>=0.9.0 <=0.9.2` on a `0.9.3-alpha.1` entry makes `0.9.0` install
+  `0.9.2` in one step, an upgrade combination nobody tested.
+* One whose upper bound includes the prereleases of the version being released is
+  worse: `<0.9.3` covers `0.9.3-alpha.N`, so the alpha becomes installable *from*
+  a later alpha of the same version. With `alpha.2 replaces alpha.1` that is a
+  cycle, and OLM resolves it by marking both CSVs `Replacing`/`BeingReplaced`
+  while the subscription fails with `ConstraintsNotSatisfiable` — it does not
+  recover on its own.
+* A cycle needs at least two alphas in the channel, so it cannot appear while
+  only one exists. A migration test has to run against a catalog that already
+  contains the second release.
+
+When a channel looks wrong, read the chain before touching the graph. This prints
+it, and every entry after the first should replace the one before it:
+
+```bash
+opm render quay.io/3scale-sre/<package>-catalog:<tag> -o yaml |
+  yq -r 'select(.schema == "olm.channel") | .name + ": " +
+         ([.entries[] | .name + " <- " + (.replaces // "(first)")] | join(" | "))'
+```
 
 The only mutable registry tag in this flow is `catalog:latest`. Existing versioned
 images are never rebuilt or overwritten. A failed registry/API request fails the
