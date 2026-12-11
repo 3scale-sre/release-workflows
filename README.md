@@ -356,10 +356,19 @@ configured locally; secrets are passed by the caller for that job.
 
 ### State and publication
 
-Each consumer has its own protected `catalog` branch. Terraform initially copies
-`main` to preserve the historical graph. The first publisher checkpoint cleans
-that branch's checkout using a normal fast-forward commit; it does not rewrite
-history, require a force push, or discard catalog entries.
+Each consumer has its own protected `catalog` branch, bootstrapped once from the
+**published** catalog rather than from a copy of `main`: render the catalog image
+currently served to the clusters (`opm render quay.io/3scale-sre/<package>-catalog:<tag>`)
+or copy the channel files and CSVs from wherever they were last published, then
+check the result with `opm validate` and by listing the head of every channel.
+A bootstrap cut from a stale checkout drops channel entries and CSVs without
+complaining, and the first release publishes a catalog whose stable channel ends
+wherever that snapshot ended: fresh installs regress to an older version, and a
+subscription that is later moved to the alpha channel has no edge to follow.
+Copying `main` is only correct while `main` is what the published catalog was
+built from. The first publisher checkpoint then cleans the branch's checkout using
+a normal fast-forward commit; it does not rewrite history, require a force push,
+or discard catalog entries.
 
 The ownership boundary is:
 
@@ -402,6 +411,21 @@ Publication proceeds through durable checkpoints:
    stable release. Stable also gets `api/vX.Y.Z`.
 8. Copy the catalog by digest to `:latest`, verify the pointer, and mark the
    release published.
+
+### Channel migration
+
+Stable releases are appended to both the alpha and stable channels, so in a
+complete catalog the next alpha `replaces` the stable head and switching a
+subscription from `stable` to `alpha` follows it. Do not rely on that alone:
+
+* Give the alpha entry a `skipRange` covering the stable line it should be
+  reachable from (for example `>=0.9.0 <0.9.3`). The switch then resolves to a
+  single InstallPlan for the channel head instead of walking intermediate entries,
+  and it keeps working if the channel history is ever incomplete.
+* Exercise the switch on a throwaway cluster before touching a real subscription.
+  With no edge OLM does **not** fail loudly: the subscription keeps its
+  `installedCSV`, creates no InstallPlan and reports no condition, so the
+  migration looks applied while nothing moves.
 
 The only mutable registry tag in this flow is `catalog:latest`. Existing versioned
 images are never rebuilt or overwritten. A failed registry/API request fails the
