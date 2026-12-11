@@ -330,6 +330,73 @@ class PromotionMappingTests(unittest.TestCase):
             with self.subTest(mutation=mutate), self.assertRaises((ValueError, subprocess.CalledProcessError)):
                 writer.resolve_target(targets, "preview", "service")
 
+    def test_scalar_pin_writes_only_the_tag_and_keeps_the_document_shape(self):
+        target = copy.deepcopy(TARGETS["preview/pins"])
+        document = DOCUMENTS["environments/preview/pins.yaml"]
+        rendered = writer.candidate_documents(
+            writer.validate_target(target, "preview", "pins"),
+            {"environments/preview/pins.yaml": document},
+            {"IMAGE_NAME": target["image_name"], "IMAGE_TAG": "v1.1.0"})
+        result = json.loads(rendered["environments/preview/pins.yaml"])
+        self.assertEqual(result["data"], {"service-tag": "v1.1.0", "unrelated": "keep-me"})
+        self.assertEqual(result["kind"], "ConfigMap")
+        self.assertEqual(result["metadata"]["name"], "pipeline-pins")
+
+    def test_scalar_pin_honours_semver_ordering(self):
+        target = copy.deepcopy(TARGETS["preview/pins"])
+        document = DOCUMENTS["environments/preview/pins.yaml"]
+        documents = {"environments/preview/pins.yaml": document}
+        for tag, expected in (("v1.0.0", "v1.0.0"), ("v0.9.0", "v1.0.0"), ("v1.1.0", "v1.1.0")):
+            with self.subTest(tag=tag):
+                rendered = writer.candidate_documents(
+                    writer.validate_target(target, "preview", "pins"), documents,
+                    {"IMAGE_NAME": target["image_name"], "IMAGE_TAG": tag})
+                self.assertEqual(json.loads(rendered["environments/preview/pins.yaml"])["data"]["service-tag"], expected)
+
+    def test_scalar_reference_mode_requires_a_digest_pinned_reviewed_image(self):
+        target = copy.deepcopy(TARGETS["preview/pins"])
+        target["files"][0]["value"] = "reference"
+        target["files"][0]["fields"] = [".data.service-tag"]
+        target = writer.validate_target(target, "preview", "pins")
+        text = json.dumps({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "pipeline-pins"},
+                           "data": {"service-tag": target["image_name"] + "@" + DIGEST}}) + "\n"
+        rendered = writer.candidate_documents(target, {"environments/preview/pins.yaml": text},
+                                             {"IMAGE_REFERENCE": target["image_name"] + "@" + DIGEST})
+        self.assertEqual(json.loads(rendered["environments/preview/pins.yaml"])["data"]["service-tag"],
+                         target["image_name"] + "@" + DIGEST)
+        with self.assertRaisesRegex(ValueError, "digest pinned reference"):
+            writer.candidate_documents(target, {"environments/preview/pins.yaml": text},
+                                       {"IMAGE_REFERENCE": "docker.io/attacker/x@" + DIGEST})
+
+    def test_scalar_shapes_are_validated(self):
+        cases = [
+            (lambda f: f.pop("value"), "requires value to be tag or reference"),
+            (lambda f: f.update(value="auto"), "requires value to be tag or reference"),
+            (lambda f: f.update(resource_kind=None, resource_name=None), "scalar references"),
+            (lambda f: f.update(fields=[".metadata.name"]), "resource spec or data"),
+          ]
+        for mutate, message in cases:
+            target = copy.deepcopy(TARGETS["preview/pins"])
+            mutate(target["files"][0])
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                writer.validate_target(target, "preview", "pins")
+        structured = copy.deepcopy(TARGETS["preview/service"])
+        structured["files"][0]["value"] = "tag"
+        with self.assertRaisesRegex(ValueError, "only the scalar writer"):
+            writer.validate_target(structured, "preview", "service")
+
+    def test_scalar_pin_copies_a_reviewed_source_value(self):
+        target = writer.validate_target(copy.deepcopy(TARGETS["preview/pins"]), "preview", "pins")
+        source = copy.deepcopy(target)
+        snapshot = json.dumps({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "pipeline-pins"},
+                               "data": {"service-tag": "v1.2.0", "unrelated": "keep-me"}}) + "\n"
+        rendered = writer.promoted_documents(
+            target, source,
+            {"environments/preview/pins.yaml": DOCUMENTS["environments/preview/pins.yaml"]},
+            {"environments/preview/pins.yaml": snapshot})
+        result = json.loads(rendered["environments/preview/pins.yaml"])
+        self.assertEqual(result["data"], {"service-tag": "v1.2.0", "unrelated": "keep-me"})
+
     def test_suspended_must_be_a_boolean(self):
         for value in ("true", "yes", 1, 0, None, []):
             targets = copy.deepcopy(TARGETS)
