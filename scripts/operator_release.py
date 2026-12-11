@@ -12,6 +12,10 @@ import subprocess
 from registry import Registry
 
 VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:-alpha\.(\d+))?\Z")
+
+# Operator packages this implementation publishes. Each one names a repository
+# under 3scale-sre/ that carries the release-* Makefile contract.
+SUPPORTED_PACKAGES = ("marin3r", "saas-operator", "prometheus-exporter-operator")
 PHASES = ("reserved", "prepared", "operator", "bundle-prepared", "bundle", "catalog-ready", "catalog", "published")
 
 
@@ -46,8 +50,8 @@ class Publisher:
     def __init__(self, source, state_dir, package, mode, request_id, override="", registry=None):
         self.source = Path(source).resolve()
         self.state_dir = Path(state_dir).resolve()
-        if package not in ("marin3r", "saas-operator"):
-            raise ValueError("package must be marin3r or saas-operator")
+        if package not in SUPPORTED_PACKAGES:
+            raise ValueError("package must be one of " + ", ".join(SUPPORTED_PACKAGES))
         self.package, self.mode, self.request_id, self.override = package, mode, str(request_id), override
         self.registry = registry or Registry()
         self.environment = dict(os.environ, GIT_AUTHOR_NAME="3scale-robot", GIT_AUTHOR_EMAIL="3scale-operations@redhat.com",
@@ -325,7 +329,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", required=True)
     parser.add_argument("--state-dir", required=True)
-    parser.add_argument("--package", required=True, choices=("marin3r", "saas-operator"))
+    parser.add_argument("--package", required=True, choices=SUPPORTED_PACKAGES)
     parser.add_argument("--mode", required=True, choices=("alpha", "stable-patch", "stable-minor"))
     parser.add_argument("--request-id", required=True)
     parser.add_argument("--version-override", default="")
