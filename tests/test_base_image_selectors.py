@@ -20,7 +20,14 @@ class Registry:
         self.listings = {}
         self.digests = {}
         self.configs = {}
+        self.indexes = {}
         self.failure = None
+
+    def manifests(self, repository, reference):
+        key = (repository, reference)
+        if key in self.indexes:
+            return self.indexes[key]
+        raise AssertionError(f"unexpected manifest lookup: {key}")
 
     def tags(self, repository):
         if self.failure:
@@ -305,6 +312,62 @@ class BaseInputsSelectorTests(unittest.TestCase):
                          "release/2026")
         with self.assertRaisesRegex(ValueError, "unsupported base image selector type"):
             expected_stream({"type": "unknown"}, {})
+
+class PlatformAwareRefreshTests(unittest.TestCase):
+    """A rebuilt index that only moves other platforms must not trigger a rebuild."""
+
+    def setUp(self):
+        self.registry = Registry()
+        self.pins = {"builder": f"{GOLANG}:1.26.12@{digest('a')}"}
+        self.registry.listings[GOLANG] = ["1.26.12"]
+        self.registry.digests[GOLANG, "1.26.12"] = digest("b")
+
+    def rule(self, **extra):
+        return {"type": "base-inputs", "pins": [dict(
+            {"pin": "builder", "repository": GOLANG, "mode": "tag-line", "line": "1.26"}, **extra)]}
+
+    def index(self, reference, linux_a, linux_b, windows):
+        self.registry.indexes[GOLANG, reference] = {
+            ("linux", "amd64"): (linux_a,), ("linux", "arm64"): (linux_b,), ("windows", "amd64"): (windows,)}
+
+    def test_windows_only_index_change_is_not_a_refresh(self):
+        self.index("1.26.12", digest("c"), digest("d"), digest("e"))
+        self.index(digest("a"), digest("c"), digest("d"), digest("f"))
+        self.assertEqual(select(self.rule(platforms=["linux/amd64", "linux/arm64"]), self.pins, self.registry), [])
+
+    def test_change_on_a_built_platform_still_refreshes(self):
+        self.index("1.26.12", digest("c"), digest("d"), digest("e"))
+        self.index(digest("a"), digest("z"), digest("d"), digest("e"))
+        proposal = select(self.rule(platforms=["linux/amd64", "linux/arm64"]), self.pins, self.registry)[0]
+        self.assertEqual(proposal["kind"], "refresh")
+        self.assertEqual(proposal["pins"]["builder"], f"{GOLANG}:1.26.12@{digest('b')}")
+
+    def test_without_declared_platforms_any_index_change_refreshes(self):
+        proposal = select(self.rule(), self.pins, self.registry)[0]
+        self.assertEqual(proposal["pins"]["builder"], f"{GOLANG}:1.26.12@{digest('b')}")
+
+    def test_single_platform_manifest_counts_as_changed(self):
+        self.registry.indexes[GOLANG, "1.26.12"] = {}
+        self.registry.indexes[GOLANG, digest("a")] = {}
+        proposal = select(self.rule(platforms=["linux/amd64"]), self.pins, self.registry)[0]
+        self.assertEqual(proposal["kind"], "refresh")
+
+    def test_floating_tag_uses_the_same_platform_rule(self):
+        pins = {"runtime": f"{DISTROLESS}:nonroot@{digest('a')}"}
+        selector = {"type": "base-inputs", "pins": [dict(
+            {"pin": "runtime", "repository": DISTROLESS, "mode": "floating-tag", "tag": "nonroot"},
+            platforms=["linux/amd64"])]}
+        self.registry.digests[DISTROLESS, "nonroot"] = digest("b")
+        self.registry.indexes[DISTROLESS, "nonroot"] = {("linux", "amd64"): (digest("c"),),
+                                                       ("linux", "arm64"): (digest("d"),)}
+        self.registry.indexes[DISTROLESS, digest("a")] = {("linux", "amd64"): (digest("c"),),
+                                                         ("linux", "arm64"): (digest("e"),)}
+        self.assertEqual(select(selector, pins, self.registry), [])
+
+    def test_declared_platforms_must_be_unique_os_architecture_pairs(self):
+        for platforms in ([], ["linux"], ["linux/amd64", "linux/amd64"], [7], "linux/amd64"):
+            with self.subTest(platforms=platforms), self.assertRaisesRegex(ValueError, "os/architecture"):
+                select(self.rule(platforms=platforms), self.pins, self.registry)
 
 
 if __name__ == "__main__":

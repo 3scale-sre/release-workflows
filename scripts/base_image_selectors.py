@@ -9,6 +9,7 @@ DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 PRODUCT_TAG = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\Z")
 TAG_LINE = re.compile(r"([0-9]+\.[0-9]+)(?:\.([0-9]+))?\Z")
 PIN_ID = re.compile(r"[a-z][a-z0-9_-]*\Z")
+PLATFORM = re.compile(r"([a-z0-9]+)/([a-z0-9]+)\Z")
 
 
 def split_pin(value):
@@ -45,6 +46,33 @@ class Skopeo:
         if not DIGEST.fullmatch(result):
             raise ValueError("registry returned an invalid digest")
         return result
+
+    def manifests(self, repository, reference):
+        """Map (os, architecture) to that platform's manifest digests.
+
+        Returns an empty mapping for a single-platform manifest, where there is no
+        platform metadata to compare.
+        """
+        separator = "@" if reference.startswith("sha256:") else ":"
+        document = self._json("inspect", "--raw", f"docker://{repository}{separator}{reference}")
+        if not isinstance(document, dict):
+            raise ValueError("registry returned an invalid manifest document")
+        rows = document.get("manifests")
+        if rows is None:
+            return {}
+        if not isinstance(rows, list):
+            raise ValueError("registry returned an invalid manifest index")
+        result = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("registry returned an invalid manifest entry")
+            platform = row.get("platform") or {}
+            key = (platform.get("os"), platform.get("architecture"))
+            digest = row.get("digest")
+            if not isinstance(digest, str) or not key[0] or not key[1]:
+                continue
+            result.setdefault(key, []).append(digest)
+        return {key: tuple(sorted(value)) for key, value in result.items()}
 
     def labels(self, repository, digest):
         return self._json("inspect", "--config", f"docker://{repository}@{digest}").get("config", {}).get("Labels") or {}
@@ -125,6 +153,40 @@ def ubi_pair(selector, pins, registry):
     return proposals
 
 
+def platforms_of(rule):
+    """Validate an optional declared platform list for a base-inputs pin rule."""
+    platforms = rule.get("platforms")
+    if platforms is None:
+        return None
+    if (not isinstance(platforms, list) or not platforms
+            or any(not isinstance(value, str) or not PLATFORM.fullmatch(value) for value in platforms)
+            or len(set(platforms)) != len(platforms)):
+        raise ValueError("base-inputs platforms must be a nonempty list of unique os/architecture values")
+    return platforms
+
+
+def same_platform_content(registry, repository, tag, pinned, platforms):
+    """True when every declared platform resolves identically at the tag and at the pin.
+
+    A rebuilt index can change while the manifests this image builds are untouched -
+    for example when only the Windows entries of a multi-platform index move. Pinning
+    the new index would then rebuild and re-promote an image whose content is the same.
+    Anything the registry cannot describe precisely counts as a change.
+    """
+    if not platforms:
+        return False
+    current = registry.manifests(repository, tag)
+    expected = registry.manifests(repository, pinned)
+    if not current or not expected:
+        return False
+    for platform in platforms:
+        match = PLATFORM.fullmatch(platform)
+        key = (match[1], match[2])
+        if current.get(key) != expected.get(key):
+            return False
+    return True
+
+
 def base_inputs(selector, pins, registry):
     """Refresh declared compiler/runtime inputs without crossing their declared line.
 
@@ -152,6 +214,7 @@ def base_inputs(selector, pins, registry):
         if repository != rule.get("repository"):
             raise ValueError(f"base-inputs pin {pin} does not match the configured repository")
         mode = rule.get("mode")
+        platforms = platforms_of(rule)
         if mode == "tag-line":
             line = rule.get("line")
             match = TAG_LINE.fullmatch(tag)
@@ -168,7 +231,8 @@ def base_inputs(selector, pins, registry):
             if newest is not None and version(newest) > version(tag):
                 selected[pin] = f"{repository}:{newest}@{registry.digest(repository, newest)}"
                 advanced = True
-            elif remote_pinned != digest:
+            elif remote_pinned != digest and not same_platform_content(
+                    registry, repository, tag, digest, platforms):
                 selected[pin] = f"{repository}:{tag}@{remote_pinned}"
                 refreshed = True
         elif mode == "floating-tag":
@@ -176,7 +240,8 @@ def base_inputs(selector, pins, registry):
             if not isinstance(tag_line, str) or tag != tag_line:
                 raise ValueError(f"base-inputs pin {pin} does not carry the configured floating tag")
             remote_tag = registry.digest(repository, tag)
-            if remote_tag != digest:
+            if remote_tag != digest and not same_platform_content(
+                    registry, repository, tag, digest, platforms):
                 selected[pin] = f"{repository}:{tag}@{remote_tag}"
                 refreshed = True
         else:
