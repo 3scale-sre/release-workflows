@@ -58,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           case "${PACKAGE}" in
-            marin3r|saas-operator) ;;
+            marin3r|saas-operator|prometheus-exporter-operator) ;;
             *) echo 'Unsupported operator package' >&2; exit 1 ;;
           esac
           test "${GITHUB_REPOSITORY}" = "3scale-sre/${PACKAGE}"

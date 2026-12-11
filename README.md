@@ -340,7 +340,7 @@ Inputs:
 
 | Input | Meaning |
 | --- | --- |
-| `package` | `marin3r` or `saas-operator` |
+| `package` | `marin3r`, `saas-operator`, or `prometheus-exporter-operator` |
 | `mode` | `alpha`, `stable-patch`, or `stable-minor` |
 | `implementation_ref` | Same full commit SHA as the reusable workflow reference |
 | `version_override` | Optional exact stable `X.Y.Z`; never accepted for alpha |
