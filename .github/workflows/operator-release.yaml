@@ -109,6 +109,10 @@ jobs:
           password: ${{ secrets.REGISTRY_PASSWORD }}
 
       - name: Publish or resume the operator release
+        env:
+          # Release validation may temporarily raise the disposable runner's
+          # inotify limit; the operator's shared E2E teardown restores it.
+          RAISE_INOTIFY: "yes"
         run: |
           set -euo pipefail
           args=(
