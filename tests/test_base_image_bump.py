@@ -224,6 +224,39 @@ class BaseImageBumpTests(unittest.TestCase):
         self.assertEqual(set(changed), {"recipe.json"})
         self.assertFalse((self.source / ".github/scripts").exists())
 
+    def two_image_recipe(self):
+        """Two variants that share one base pin, as apicast-cloud-hosted does."""
+        self.shared_adapter_recipe()
+        second = json.loads(json.dumps(self.recipe["images"][0]))
+        second["variant"] = "mapping-service"
+        second["dockerfile"] = "mapping-service/Dockerfile"
+        self.recipe["images"].append(second)
+        adapter = self.recipe["updates"][0]["adapter"]
+        adapter.pop("variant", None)
+        adapter["all_images"] = True
+        self.commit_recipe()
+
+    def test_shared_adapter_all_images_moves_one_shared_pin(self):
+        self.pins = {"builder": f"{self.repo}:1.26@{digest('a')}"}
+        self.registry.listings[self.repo] = ["1.26", "1.26.9"]
+        self.registry.digests[self.repo, "1.26"] = digest("a")
+        self.registry.digests[self.repo, "1.26.9"] = digest("b")
+        self.two_image_recipe()
+        proposal = self.run_bump(update_id="base-images")["proposals"][0]
+        selected = json.loads(self.git("show", f"refs/remotes/origin/{proposal['head']}:recipe.json"))
+        self.assertEqual([image["base_inputs"]["BUILDER_IMAGE"] for image in selected["images"]],
+                         [proposal["pins"]["builder"]] * 2)
+
+    def test_shared_adapter_all_images_rejects_images_that_disagree(self):
+        self.pins = {"builder": f"{self.repo}:1.26@{digest('a')}"}
+        self.registry.listings[self.repo] = ["1.26"]
+        self.registry.digests[self.repo, "1.26"] = digest("a")
+        self.two_image_recipe()
+        self.recipe["images"][1]["base_inputs"]["BUILDER_IMAGE"] = f"{self.repo}:1.26@{digest('b')}"
+        self.commit_recipe()
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            self.run_bump(update_id="base-images")
+
     def test_shared_adapter_declarations_are_validated_before_any_git_write(self):
         cases = [
             ({"shared": "unknown-adapter", "recipe": "recipe.json", "inputs": {"builder": "BUILDER_IMAGE"}},
@@ -236,6 +269,10 @@ class BaseImageBumpTests(unittest.TestCase):
              "pin-to-INPUT_KEY"),
             ({"shared": "recipe-base-inputs", "recipe": "recipe.json", "inputs": {"builder": "BUILDER_IMAGE"},
               "script": "evil.sh"}, "unsupported fields"),
+            ({"shared": "recipe-base-inputs", "recipe": "recipe.json", "inputs": {"builder": "BUILDER_IMAGE"},
+              "all_images": "yes"}, "all_images"),
+            ({"shared": "recipe-base-inputs", "recipe": "recipe.json", "variant": "acpm",
+              "all_images": True, "inputs": {"builder": "BUILDER_IMAGE"}}, "excludes variant"),
         ]
         for adapter, message in cases:
             with self.subTest(adapter=adapter), self.assertRaisesRegex(ValueError, message):
