@@ -244,6 +244,13 @@ annotations included, unless the candidate tag sorts strictly above every pinned
 block (`sort -V`): an equal or older tag is a no-op, so a poller cannot re-propose
 the pinned release or downgrade it. This repository owns execution:
 
+- A structured target declares every required annotation selector
+  (`image-digest`, `image-build-date`, `image-url`, `image-upstream-commit-url`,
+  `image-vcs-ref`) and may additionally declare the optional `image-base-image`
+  selector. The optional one is written only when the target declares it and the
+  candidate carries the value (`IMAGE_BASE_IMAGE`, the base images a shared
+  producer recorded in `io.github.release-workflows.base-inputs`), so adding it
+  never changes every mapping in the fleet at once.
 - A mapping file entry declares `kind`: `structured` (an image block with `tag`,
   `name`, `pullSecretName`), `reference` (a JSON-patch array holding one full
   digest-pinned reference per field), or `scalar` (a plain string field in a

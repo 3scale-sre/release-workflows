@@ -35,7 +35,7 @@ class PromotionWriterTests(unittest.TestCase):
         for name in tuple(self.environment):
             if name.startswith("GIT_") and name not in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT"):
                 self.environment.pop(name)
-        self.environment.update({name: "" for name in (*writer.CANDIDATE_ANNOTATIONS.values(), "IMAGE_NAME", "IMAGE_TAG", "IMAGE_REFERENCE")})
+        self.environment.update({name: "" for name in (*writer.CANDIDATE_ANNOTATIONS.values(), *writer.OPTIONAL_ANNOTATIONS.values(), "IMAGE_NAME", "IMAGE_TAG", "IMAGE_REFERENCE")})
         self.environment_patch = patch.dict(os.environ, self.environment, clear=True)
         self.environment_patch.start()
         self.addCleanup(self.environment_patch.stop)
@@ -244,6 +244,34 @@ class PromotionWriterTests(unittest.TestCase):
         candidate = self.candidate("v1.0.0") | {"IMAGE_DIGEST": "sha256:" + "a" * 64}
         self.assertEqual(writer.candidate_documents(target, documents, candidate), documents)
 
+    def test_optional_base_image_annotation_is_written_only_when_declared_and_present(self):
+        field = '.metadata.annotations."build.example/image-base-image"'
+        documents = self.documents(self.target())
+        candidate = self.candidate() | {"IMAGE_BASE_IMAGE": "IMAGE=1.26.0-89"}
+
+        # Opt-in: a target that does not declare the selector never gets the annotation,
+        # even when the candidate carries the value.
+        plain = writer.candidate_documents(self.target(), documents, candidate)
+        # yq v4 emits [] or [null] for an absent optional key depending on the version.
+        self.assertIn(writer.yq_values(plain[self.target()["files"][0]["path"]], field), ([], [None]))
+
+        self.targets["preview/service"]["annotation_fields"]["image-base-image"] = field
+        declared = self.target()
+        written = writer.candidate_documents(declared, documents, candidate)
+        self.assertEqual(writer.yq_values(written[declared["files"][0]["path"]], field), ["IMAGE=1.26.0-89"])
+
+        # Absent from the candidate: a value already in the manifest is left alone.
+        path = declared["files"][0]["path"]
+        seeded = json.loads(documents[path])
+        seeded["metadata"].setdefault("annotations", {})["build.example/image-base-image"] = "IMAGE=stale"
+        kept = writer.candidate_documents(declared, {path: json.dumps(seeded) + "\n"}, self.candidate())
+        self.assertEqual(writer.yq_values(kept[path], field), ["IMAGE=stale"])
+
+    def test_source_target_annotation_mismatch_is_rejected(self):
+        self.targets["production/service"]["annotation_fields"]["image-base-image"] = '.metadata.annotations."build.example/image-base-image"'
+        with self.assertRaisesRegex(ValueError, "source/target annotation mismatch"):
+            writer.resolve_target(self.targets, "production", "service")
+
     def test_annotations_and_source_metadata_are_data_not_scripts(self):
         payload = '$(touch injected); `touch injected`; " | load("/etc/passwd")'
         candidate = self.candidate()
@@ -323,6 +351,7 @@ class PromotionMappingTests(unittest.TestCase):
                      lambda t: t["files"][0].update(path=[]), lambda t: t["files"][0].update(fields=[".spec.image | load(\"/etc/passwd\")"]),
                      lambda t: t["files"][0].update(fields=[".metadata.annotations"]),
                      lambda t: t["annotation_fields"].update({"image-url": ".spec.image"}),
+                     lambda t: t["annotation_fields"].update({"image-not-declared": ".spec.image"}),
                      lambda t: t.update(files=t["files"] * 2)]
         for mutate in mutations:
             targets = copy.deepcopy(TARGETS)

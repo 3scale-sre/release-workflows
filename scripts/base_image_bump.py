@@ -39,7 +39,7 @@ def adapter_command(source, update):
         return [str(executable)], {}
     if not isinstance(declared, dict):
         raise ValueError("update adapter must be a path or a shared adapter object")
-    unknown = set(declared) - {"shared", "recipe", "inputs", "variant"}
+    unknown = set(declared) - {"shared", "recipe", "inputs", "variant", "all_images"}
     if unknown:
         raise ValueError(f"shared adapter has unsupported fields: {sorted(unknown)}")
     name = declared.get("shared")
@@ -65,6 +65,13 @@ def adapter_command(source, update):
         if not isinstance(variant, str) or not variant:
             raise ValueError("shared adapter variant must be a nonempty string")
         context["variant"] = variant
+    all_images = declared.get("all_images")
+    if all_images is not None:
+        if type(all_images) is not bool:
+            raise ValueError("shared adapter all_images must be a boolean")
+        if all_images and variant is not None:
+            raise ValueError("shared adapter all_images excludes variant")
+        context["all_images"] = all_images
     return [sys.executable, str(Path(__file__).with_name(script))], {"ADAPTER_CONTEXT": json.dumps(context)}
 
 
@@ -74,7 +81,11 @@ def adapter(source, update, operation, pins=None):
     result = subprocess.run([*command, operation], cwd=source,
                             env=dict(os.environ, **extra_environment),
                             input=json.dumps(payload) if payload is not None else "",
-                            check=True, text=True, capture_output=True)
+                            check=False, text=True, capture_output=True)
+    if result.returncode != 0:
+        # Surface the adapter's own message: a bare traceback in the workflow log hides
+        # the reason (an undeclared pin, images that disagree, an ambiguous occurrence).
+        raise ValueError(f"adapter {operation} failed: {(result.stderr or result.stdout).strip()}")
     assert_allowed(source, update["files"], include_ignored=True)
     value = json.loads(result.stdout)
     if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
