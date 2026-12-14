@@ -20,6 +20,13 @@ CANDIDATE_ANNOTATIONS = {
     "image-upstream-commit-url": "IMAGE_UPSTREAM_COMMIT_URL",
 }
 
+# Written only by the targets that declare them, so adding one does not force every
+# structured mapping in the fleet to change at once. A target that wants the value adds the
+# selector; the value is skipped when the candidate does not carry it.
+OPTIONAL_ANNOTATIONS = {
+    "image-base-image": "IMAGE_BASE_IMAGE",
+}
+
 
 def command(args, *, cwd=None, text=None, env=None):
     return subprocess.run(
@@ -107,7 +114,9 @@ def validate_target(target, environment, component):
     structured = any(file.get("kind") == "structured" for file in files)
     annotations = target.get("annotation_fields")
     expected_annotations = set(CANDIDATE_ANNOTATIONS) | {"image-vcs-ref"} if structured else set()
-    if not isinstance(annotations, dict) or set(annotations) != expected_annotations:
+    allowed_annotations = expected_annotations | set(OPTIONAL_ANNOTATIONS)
+    if (not isinstance(annotations, dict)
+            or not expected_annotations <= set(annotations) <= allowed_annotations):
         raise ValueError("mapping annotation field mismatch")
     for field in annotations.values():
         validate_selector(field, annotation=True)
@@ -162,6 +171,8 @@ def resolve_target(targets, environment, component):
                 (left["kind"], len(left["fields"])) != (right["kind"], len(right["fields"]))
                 for left, right in zip(source["files"], target["files"])):
             raise ValueError("source/target writer shape mismatch")
+        if set(source["annotation_fields"]) != set(target["annotation_fields"]):
+            raise ValueError("source/target annotation mismatch")
     return target
 
 
@@ -285,7 +296,9 @@ def candidate_documents(target, documents, candidate):
                 continue
             for field in file["fields"]:
                 assignments.extend(image_assignments(field, tag))
-            assignments.extend((target["annotation_fields"][name], candidate[var]) for name, var in CANDIDATE_ANNOTATIONS.items() if candidate.get(var))
+            for name, var in {**CANDIDATE_ANNOTATIONS, **OPTIONAL_ANNOTATIONS}.items():
+                if name in target["annotation_fields"] and candidate.get(var):
+                    assignments.append((target["annotation_fields"][name], candidate[var]))
         rendered = rewrite(text, assignments)
         inspect_file(rendered, file)
         result[file["path"]] = rendered
