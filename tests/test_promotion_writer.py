@@ -252,7 +252,8 @@ class PromotionWriterTests(unittest.TestCase):
         # Opt-in: a target that does not declare the selector never gets the annotation,
         # even when the candidate carries the value.
         plain = writer.candidate_documents(self.target(), documents, candidate)
-        self.assertEqual(writer.yq_values(plain[self.target()["files"][0]["path"]], field), [])
+        # yq v4 emits [] or [null] for an absent optional key depending on the version.
+        self.assertIn(writer.yq_values(plain[self.target()["files"][0]["path"]], field), ([], [None]))
 
         self.targets["preview/service"]["annotation_fields"]["image-base-image"] = field
         declared = self.target()
