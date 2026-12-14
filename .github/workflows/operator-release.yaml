@@ -36,7 +36,9 @@ permissions:
 
 jobs:
   publish:
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 AppArmor blocks rootless Podman network teardown.
+    # Keep 24.04 until actions/runner-images#15182 is deployed and verified.
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     # The lock covers version allocation, images, tags AND catalog:latest. In
     # particular, a new alpha must not replace a pending human stable request.
