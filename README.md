@@ -508,6 +508,13 @@ validation on its disposable hosted runner. Consumers with opt-in inotify
 management use their shared E2E raise/restore path; local Make invocations retain
 their non-mutating default. The shared workflow does not duplicate sysctl logic.
 
+The operator release job pins `ubuntu-24.04`: Ubuntu 26.04's AppArmor profile
+currently denies Podman signalling its `pasta` network helper during rootless
+network teardown ([runner-images#15182](https://github.com/actions/runner-images/issues/15182)).
+Revisit the pin only after the upstream image fix is deployed and release
+teardown is verified. Cleanup errors remain fatal; the workflow does not modify
+AppArmor policy or switch container runtimes.
+
 ## Required generated-source check
 
 Consumers call
