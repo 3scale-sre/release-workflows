@@ -503,6 +503,11 @@ The publisher supplies `VERSION` and `CHANNEL=alpha|stable` to every stage:
 
 The shared publisher, not a consumer target, advances `catalog:latest`.
 
+The operator release workflow sets `RAISE_INOTIFY=yes` for publication and
+validation on its disposable hosted runner. Consumers with opt-in inotify
+management use their shared E2E raise/restore path; local Make invocations retain
+their non-mutating default. The shared workflow does not duplicate sysctl logic.
+
 ## Required generated-source check
 
 Consumers call
