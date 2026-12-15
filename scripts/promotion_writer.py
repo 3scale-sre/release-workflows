@@ -125,7 +125,7 @@ def validate_target(target, environment, component):
     for file in files:
         if not {"path", "kind", "resource_kind", "resource_name", "fields"}.issubset(file):
             raise ValueError("mapping file missing required fields")
-        if file.get("kind") not in ("structured", "reference", "scalar"):
+        if file.get("kind") not in ("structured", "reference", "scalar", "kustomize-image"):
             raise ValueError("unsupported writer kind")
         if file["kind"] == "scalar":
             if file.get("value") not in ("tag", "reference"):
@@ -136,6 +136,15 @@ def validate_target(target, environment, component):
         if not isinstance(fields, list) or not fields or any(not isinstance(field, str) for field in fields) or len(set(fields)) != len(fields):
             raise ValueError("mapping fields must be a nonempty list of unique selectors")
         resource_kind, resource_name = file.get("resource_kind"), file.get("resource_name")
+        if file["kind"] == "kustomize-image":
+            # A Kustomization `images:` entry holds the tag and the digest of one image; the
+            # selector names that entry and the writer maintains both keys together.
+            if resource_kind is not None or resource_name is not None:
+                raise ValueError("kustomize-image mappings address the file itself")
+            expected = f'.images[] | select(.name == "{target["image_name"]}")'
+            if fields != [expected]:
+                raise ValueError(f"kustomize-image selector must be exactly {expected!r}")
+            continue
         if resource_kind is None:
             if resource_name is not None or file["kind"] != "reference":
                 raise ValueError("JSON patch mappings require scalar references")
@@ -189,6 +198,9 @@ def inspect_file(text, file):
             raise ValueError(f"{file['path']}: resource name mismatch")
         if not isinstance(metadata.get("annotations", {}), dict):
             raise ValueError(f"{file['path']}: annotations must be a mapping")
+    elif file["kind"] == "kustomize-image":
+        if not isinstance(root, dict):
+            raise ValueError(f"{file['path']}: expected a Kustomization document")
     elif not isinstance(root, list):
         raise ValueError(f"{file['path']}: expected a JSON patch array")
     values = []
@@ -203,6 +215,13 @@ def inspect_file(text, file):
             for key in ("name", "pullSecretName"):
                 if key in value and not isinstance(value[key], str):
                     raise ValueError(f"{file['path']}: invalid image {key}")
+        elif file["kind"] == "kustomize-image":
+            if not isinstance(value, dict):
+                raise ValueError(f"{file['path']}: expected an images entry at {field}")
+            if not isinstance(value.get("newTag"), str) or not value["newTag"]:
+                raise ValueError(f"{file['path']}: missing kustomize image tag at {field}")
+            if not isinstance(value.get("digest"), str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", value["digest"]):
+                raise ValueError(f"{file['path']}: missing kustomize image digest at {field}")
         elif not isinstance(value, str) or not value:
             raise ValueError(f"{file['path']}: missing scalar image reference at {field}")
         values.append(value)
@@ -257,6 +276,22 @@ def candidate_documents(target, documents, candidate):
             for old in current:
                 validate_reference(old, target["accepted_image_names"])
             assignments.extend((field, reference) for field in file["fields"])
+        elif file["kind"] == "kustomize-image":
+            tag = candidate.get("IMAGE_TAG", "")
+            digest = candidate.get("IMAGE_DIGEST", "")
+            if not tag and not digest:
+                result[file["path"]] = text
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", tag):
+                raise ValueError("candidate requires a valid image tag")
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                raise ValueError("candidate requires a digest for a kustomize image pin")
+            if target["tag_order"] == "semver" and any(not newer(tag, value["newTag"]) for value in current):
+                result[file["path"]] = text
+                continue
+            for field in file["fields"]:
+                assignments.append((f"({field}).newTag", tag))
+                assignments.append((f"({field}).digest", digest))
         elif file["kind"] == "scalar":
             if file["value"] == "reference":
                 reference = candidate.get("IMAGE_REFERENCE", "")
@@ -340,6 +375,10 @@ def promoted_documents(target, source, documents, snapshots):
                 elif not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", value):
                     raise ValueError("a scalar tag pin must hold a bare image tag")
                 assignments.append((field, value))
+                continue
+            if file["kind"] == "kustomize-image":
+                assignments.append((f"({field}).newTag", value["newTag"]))
+                assignments.append((f"({field}).digest", value["digest"]))
                 continue
             if value.get("name", source["image_name"]) not in source["accepted_image_names"] or value.get("name", source["image_name"]) not in target["accepted_image_names"]:
                 raise ValueError("source image name does not match reviewed registry identity")
