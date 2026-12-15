@@ -362,7 +362,7 @@ Inputs:
 | `mode` | `alpha`, `stable-patch`, or `stable-minor` |
 | `implementation_ref` | Same full commit SHA as the reusable workflow reference |
 | `version_override` | Optional exact stable `X.Y.Z`; never accepted for alpha |
-| `dry_run` | Inspect the next version and unfinished release without publishing |
+| `dry_run` | Inspect the next version, a pending release, or a base-only catalog respin without publishing |
 
 Pass `BUMP_TOKEN`, `REGISTRY_USER`, and `REGISTRY_PASSWORD` explicitly.
 `BUMP_TOKEN` must authenticate as `3scale-robot`; commits and pushes are unsigned
@@ -456,7 +456,18 @@ subscription from `stable` to `alpha` follows it. Do not rely on that alone:
   migration looks applied while nothing moves.
 
 The only mutable registry tag in this flow is `catalog:latest`. Existing versioned
-images are never rebuilt or overwritten. A failed registry/API request fails the
+images are never rebuilt or overwritten.
+
+A merge whose only change since the last published release is `catalog.Dockerfile` is
+**not** a release. The catalog content (packages, channels, CSVs) is identical, so
+allocating a version would add a bundle, a channel entry and a GitHub release for no
+operator change. The publisher detects that exact case and instead rebuilds the catalog
+image from the current `catalog` branch content on the newly pinned base, publishes it
+under an immutable `v<version>-base<source>` tag and moves `:latest` to it: no version is
+consumed, the versioned catalog tag keeps its original digest, and OLM serves the same
+graph from a different base. Anything else — including a Dockerfile change together with
+source — takes the release path, which rebuilds the catalog anyway. Re-running the same
+merged commit is idempotent: the candidate tag already exists, so nothing is pushed. A failed registry/API request fails the
 job; it is not interpreted as an absent artifact or a completed release. Legacy
 unmerged releases may have orphan images, so alpha allocation also skips versions
 already occupied in the registry.
