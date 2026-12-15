@@ -253,8 +253,11 @@ the pinned release or downgrade it. This repository owns execution:
   never changes every mapping in the fleet at once.
 - A mapping file entry declares `kind`: `structured` (an image block with `tag`,
   `name`, `pullSecretName`), `reference` (a JSON-patch array holding one full
-  digest-pinned reference per field), or `scalar` (a plain string field in a
-  resource, such as a ConfigMap entry or a Deployment `image`). A `scalar` entry also
+  digest-pinned reference per field), `scalar` (a plain string field in a resource,
+  such as a ConfigMap entry or a Deployment `image`), or `kustomize-image` (an
+  `images:` entry in a Kustomization, selected as
+  `.images[] | select(.name == "<image>")`; the writer maintains `newTag` and
+  `digest` together, so a new tag never keeps the old digest). A `scalar` entry also
   declares `value`, either `tag` (written from `IMAGE_TAG`, semver ordering applies
   when the target says so) or `reference` (written from a digest-pinned
   `IMAGE_REFERENCE` and validated against `accepted_image_names`). This is how a

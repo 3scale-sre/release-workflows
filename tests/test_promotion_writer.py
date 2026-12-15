@@ -332,6 +332,65 @@ class PromotionWriterTests(unittest.TestCase):
         self.assertEqual(outside.read_text(), original)
 
 
+class KustomizeImageMappingTests(unittest.TestCase):
+    """`images:` entries in a Kustomization: tag and digest are one unit."""
+
+    NAME = "quay.io/3scale-sre/github-webhook-relay"
+    DOCUMENT = json.dumps({
+        "apiVersion": "kustomize.config.k8s.io/v1beta1",
+        "kind": "Kustomization",
+        "images": [
+            {"name": NAME, "newTag": "sha-7d51329a3715",
+             "digest": "sha256:" + "b" * 64},
+            {"name": "quay.io/other/image", "newTag": "v1"},
+        ],
+    }) + "\n"
+
+    def target(self, **overrides):
+        target = {
+            "repository": "widget-company/test-infra", "base": "main",
+            "branch": "promotion/pro-base/relay", "environment": "pro-base", "component": "relay",
+            "labels": [], "annotation_fields": {},
+            "files": [{
+                "path": "manifests/prow/github-webhook-relay/kustomization.yaml",
+                "kind": "kustomize-image", "resource_kind": None, "resource_name": None,
+                "fields": [f'.images[] | select(.name == "{self.NAME}")'],
+            }],
+            "image_name": self.NAME, "accepted_image_names": [self.NAME], "tag_order": "none",
+        }
+        target.update(overrides)
+        return target
+
+    def write(self, candidate):
+        target = writer.validate_target(self.target(), "pro-base", "relay")
+        path = target["files"][0]["path"]
+        rendered = writer.candidate_documents(target, {path: self.DOCUMENT}, candidate)
+        return json.loads(rendered[path])
+
+    def test_tag_and_digest_are_written_together(self):
+        digest = "sha256:" + "c" * 64
+        document = self.write({"IMAGE_TAG": "relay-ci-7-abc123def456", "IMAGE_DIGEST": digest})
+        entries = {entry["name"]: entry for entry in document["images"]}
+        self.assertEqual(entries[self.NAME]["newTag"], "relay-ci-7-abc123def456")
+        self.assertEqual(entries[self.NAME]["digest"], digest)
+        self.assertEqual(entries["quay.io/other/image"], {"name": "quay.io/other/image", "newTag": "v1"})
+
+    def test_a_candidate_without_identity_leaves_the_file_untouched(self):
+        target = writer.validate_target(self.target(), "pro-base", "relay")
+        path = target["files"][0]["path"]
+        self.assertEqual(writer.candidate_documents(target, {path: self.DOCUMENT}, {}), {path: self.DOCUMENT})
+
+    def test_a_tag_without_a_digest_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.write({"IMAGE_TAG": "relay-ci-7-abc123def456"})
+
+    def test_the_selector_must_name_the_reviewed_image(self):
+        target = self.target()
+        target["files"][0]["fields"] = ['.images[] | select(.name == "quay.io/other/image")']
+        with self.assertRaisesRegex(ValueError, "kustomize-image selector"):
+            writer.validate_target(target, "pro-base", "relay")
+
+
 class PromotionMappingTests(unittest.TestCase):
     def test_nonconsumer_repository_paths_and_custom_branches_are_supported(self):
         target = writer.resolve_target(TARGETS, "preview", "service")
