@@ -30,6 +30,20 @@ on:
         required: true
       REGISTRY_PASSWORD:
         required: true
+      # Pull credential for registry.redhat.io, separate from the Quay push
+      # credential above. Needed once a package's catalog Dockerfile derives FROM a
+      # Red Hat product image (openshift4/ose-operator-registry) instead of the
+      # community operator-framework/opm. Published by
+      # platform/terraform/github/3scale-sre with visibility limited to the operator
+      # repositories.
+      #
+      # Optional in the schema so a consumer can bump its pinned implementation and
+      # pass these in one change; a build that needs them and does not receive them
+      # fails at the login step rather than halfway through a catalog build.
+      REGISTRY_REDHAT_USER:
+        required: false
+      REGISTRY_REDHAT_PASSWORD:
+        required: false
 
 permissions:
   contents: read
@@ -109,6 +123,18 @@ jobs:
           registry: quay.io
           username: ${{ secrets.REGISTRY_USER }}
           password: ${{ secrets.REGISTRY_PASSWORD }}
+
+      # Catalog images derive FROM registry.redhat.io/openshift4/ose-operator-registry,
+      # a product image that requires an authenticated pull. A second podman login
+      # merges into the same auth file, so the catalog build sees both the Quay push
+      # credential and this read credential.
+      - name: Log in to the Red Hat registry
+        if: ${{ !inputs.dry_run }}
+        uses: redhat-actions/podman-login@v1
+        with:
+          registry: registry.redhat.io
+          username: ${{ secrets.REGISTRY_REDHAT_USER }}
+          password: ${{ secrets.REGISTRY_REDHAT_PASSWORD }}
 
       - name: Publish or resume the operator release
         env:
