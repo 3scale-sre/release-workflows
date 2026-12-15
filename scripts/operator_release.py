@@ -283,6 +283,51 @@ class Publisher:
         self.checkpoint(record, "abandoned")
         print(f"Abandoned v{record['version']}: {reason}", flush=True)
 
+    def catalog_respin_record(self, source, pending):
+        """The published release a base-only main change re-cuts, or None.
+
+        A catalog Dockerfile change is not a source release: it rebuilds the image that
+        serves the same packages, channels and CSVs on a different base. Cutting a
+        version for it would add a bundle, a channel entry and a GitHub release with no
+        operator change, so it republishes the current catalog instead. The test is
+        deliberately exact: one path, nothing else in the range. Anything broader (a
+        Dockerfile plus source) takes the release path, which rebuilds the catalog too.
+        """
+        if self.mode != "alpha" or pending:
+            return None
+        published = [record for record in self.state["releases"] if record["phase"] == "published"]
+        if not published or published[-1]["source"] == source:
+            return None
+        changed = self.git("diff", "--name-only", published[-1]["source"], source).split()
+        return dict(published[-1]) if set(changed) == {"catalog.Dockerfile"} else None
+
+    def republish_catalog(self, source, record):
+        """Rebuild the served catalog image on the newly pinned base without releasing.
+
+        The versioned catalog tag is never moved: it records what that release shipped,
+        and publish_image() refuses to move a recorded digest. The respin publishes an
+        immutable `v<version>-base<source>` candidate and points `:latest` at it, which is
+        the mutable stream pointer the CatalogSource already polls. OLM then serves the
+        same content from a different base, so no Subscription or CSV changes.
+        """
+        repository = self.image(record, "catalog").rsplit(":", 1)[0]
+        candidate = f"{repository}:v{record['version']}-base{source[:7]}"
+        if self.registry.digest(candidate) is not None:
+            print(f"Catalog base respin for {source[:7]} is already published; nothing to do", flush=True)
+            return
+        self.git("checkout", "--detach", source, capture=False)
+        self.copy_artifacts(self.state_dir, self.source)
+        # Dockerfiles are source-owned after migration, not generated catalog state.
+        (self.source / "catalog" / f"{self.package}.Dockerfile").unlink(missing_ok=True)
+        self.make("release-catalog-build", record, CATALOG_IMG=candidate)
+        self.make("release-catalog-push", record, CATALOG_IMG=candidate)
+        digest = self.registry.digest(candidate)
+        if digest is None:
+            raise RuntimeError(f"catalog base respin was not published: {candidate}")
+        self.registry.promote(candidate, digest)
+        print(f"Republished the v{record['version']} catalog on the pinned base from "
+              f"{source[:7]}: {candidate}", flush=True)
+
     def run(self, dry_run=False, abandon_version="", abandon_reason=""):
         self.load()
         source = self.git("rev-parse", "origin/main")
@@ -300,8 +345,10 @@ class Publisher:
                 raise ValueError("abandon_version must name the exact pending release")
             self.abandon(pending[0], abandon_reason)
             return
+        respin = self.catalog_respin_record(source, pending)
         if dry_run:
-            print(json.dumps({"source": source, "version": self.plan(), "pending": pending}, indent=2))
+            print(json.dumps({"source": source, "catalog_respin": respin is not None,
+                              "version": None if respin else self.plan(), "pending": pending}, indent=2))
             return
         for record in pending:
             # A corrected main may replace a failed alpha only before any image
@@ -312,6 +359,9 @@ class Publisher:
                 self.abandon(record, f"Superseded before artifact publication by main@{source}")
             else:
                 self.execute(record)
+        if respin:
+            self.republish_catalog(source, respin)
+            return
         if any(record["request"] == self.request_id and record["phase"] == "published"
                for record in self.state["releases"]):
             print("This workflow request is already published; nothing to do", flush=True)

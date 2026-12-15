@@ -26,7 +26,7 @@ import os
 from pathlib import Path
 import sys
 
-stage, version, channel, operator, bundle = sys.argv[1:]
+stage, version, channel, operator, bundle, catalog_image = sys.argv[1:]
 root = Path(os.environ["FIXTURE_REGISTRY"])
 root.mkdir(parents=True, exist_ok=True)
 with (root / "events.jsonl").open("a") as events:
@@ -39,6 +39,8 @@ source_payload = (Path(os.environ["PWD"]) / "payload.txt").read_text()
 dockerfile = "FROM scratch\nLABEL release.version=" + json.dumps(version) + "\n# " + source_payload
 
 def image(role):
+    if role == "catalog" and catalog_image:
+        return catalog_image
     suffix = "" if role == "operator" else "-" + role
     return "quay.io/3scale-sre/" + package + suffix + ":v" + version
 
@@ -80,6 +82,9 @@ elif stage.endswith("-build"):
         content["bundle"] = json.loads(Path("bundle/bundle.json").read_text())
     if role == "catalog":
         content["graph"] = json.loads((Path("catalog") / package / "graph.json").read_text())
+        # A rebuilt image on a different base has different layers, so the catalog
+        # artifact must depend on the Dockerfile that produced it.
+        content["base"] = Path("catalog.Dockerfile").read_text()
     (build / (role + ".json")).write_text(json.dumps(content, sort_keys=True))
 elif stage.endswith("-push"):
     role = stage[len("release-"):-len("-push")]
@@ -244,10 +249,11 @@ class ReleaseTests(unittest.TestCase):
         (self.author / "Makefile").write_text(
             "VERSION ?= 1.4.0\n.PHONY: " + targets + "\n" + targets + ":\n\t"
             + shlex.quote(sys.executable)
-            + " fixture.py $@ '$(VERSION)' '$(CHANNEL)' '$(IMG)' '$(BUNDLE_IMGS)'\n")
+            + " fixture.py $@ '$(VERSION)' '$(CHANNEL)' '$(IMG)' '$(BUNDLE_IMGS)' '$(CATALOG_IMG)'\n")
         (self.author / "fixture.py").write_text(FIXTURE_PROGRAM)
         (self.author / ".gitignore").write_text(".fixture-build/\n/bundle/\n/bundle.Dockerfile\n")
         (self.author / "payload.txt").write_text("first source\n")
+        (self.author / "catalog.Dockerfile").write_text("FROM scratch\n")
         self.git(self.author, "add", ".")
         self.git(self.author, "commit", "-m", "initial consumer main")
         self.git(self.author, "push", "origin", "main")
@@ -390,6 +396,86 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(observed, self.registry.promotions)
         self.assertEqual(self.registry.digest("quay.io/3scale-sre/marin3r-catalog:latest"),
                          record["digests"]["catalog"])
+
+    def advance_catalog_base(self, dockerfile="FROM scratch\n# respin base\n"):
+        (self.author / "catalog.Dockerfile").write_text(dockerfile)
+        self.git(self.author, "add", "catalog.Dockerfile")
+        self.git(self.author, "commit", "-m", "pin the catalog base")
+        self.git(self.author, "push", "origin", "main")
+        return self.git(self.author, "rev-parse", "HEAD")
+
+    def test_catalog_base_respin_republishes_without_a_new_version(self):
+        self.publisher().run()
+        published = dict(self.state()["releases"][-1])
+        latest = "quay.io/3scale-sre/marin3r-catalog:latest"
+        released = self.registry.digest(latest)
+        graph = self.registry.content(latest)["graph"]
+        catalog_head = self.remote_git("rev-parse", "catalog")
+        tags = self.remote_git("tag", "--list")
+        events = len(self.events())
+        source = self.advance_catalog_base()
+
+        self.publisher(request="request-2").run()
+
+        candidate = ("quay.io/3scale-sre/marin3r-catalog:v" + published["version"]
+                     + "-base" + source[:7])
+        self.assertEqual(self.state()["releases"], [published])
+        self.assertEqual([entry["stage"] for entry in self.events()[events:]],
+                         ["release-catalog-build", "release-catalog-push"])
+        self.assertEqual(self.registry.digest(latest), self.registry.digest(candidate))
+        self.assertNotEqual(self.registry.digest(latest), released)
+        self.assertEqual(self.registry.content(candidate)["graph"], graph)
+        self.assertEqual(self.registry.promotions[-1], (candidate, self.registry.digest(candidate)))
+        self.assertEqual(self.remote_git("rev-parse", "catalog"), catalog_head)
+        self.assertEqual(self.remote_git("tag", "--list"), tags)
+        self.assertEqual(self.registry.digest(self.image(published["version"], "catalog")),
+                         published["digests"]["catalog"])
+        self.assertEqual(sorted(self.registry.github_releases), ["v" + published["version"]])
+
+    def test_catalog_and_source_change_together_still_cuts_a_version(self):
+        self.publisher().run()
+        (self.author / "catalog.Dockerfile").write_text("FROM scratch\n# mixed\n")
+        (self.author / "payload.txt").write_text("second source\n")
+        self.git(self.author, "add", ".")
+        self.git(self.author, "commit", "-m", "base plus source")
+        self.git(self.author, "push", "origin", "main")
+
+        self.publisher(request="request-2").run()
+
+        releases = self.state()["releases"]
+        self.assertEqual([record["version"] for record in releases],
+                         ["1.4.1-alpha.1", "1.4.1-alpha.2"])
+        self.assertEqual(releases[-1]["phase"], "published")
+        self.assertEqual(releases[-1]["source"], self.remote_git("rev-parse", "main"))
+
+    def test_catalog_respin_is_idempotent_for_the_same_source(self):
+        self.publisher().run()
+        self.advance_catalog_base()
+        self.publisher(request="request-2").run()
+        promotions = list(self.registry.promotions)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.publisher(request="request-3").run()
+        self.assertIn("already published", output.getvalue())
+        self.assertEqual(self.registry.promotions, promotions)
+        self.assertEqual(len(self.state()["releases"]), 1)
+
+    def test_dry_run_reports_catalog_respin_without_allocating_a_version(self):
+        self.publisher().run()
+        source = self.advance_catalog_base()
+        events = self.events()
+        tags = self.remote_git("tag", "--list")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.publisher(request="request-2").run(dry_run=True)
+        plan = json.loads(output.getvalue())
+        self.assertTrue(plan["catalog_respin"])
+        self.assertIsNone(plan["version"])
+        self.assertEqual(plan["source"], source)
+        self.assertEqual(plan["pending"], [])
+        self.assertEqual(self.events(), events)
+        self.assertEqual(self.remote_git("tag", "--list"), tags)
+        self.assertEqual(len(self.state()["releases"]), 1)
 
     def test_dry_run_uses_catalog_baseline_without_mutating_branches_or_artifacts(self):
         branches = self.remote_git("show-ref", "--heads")

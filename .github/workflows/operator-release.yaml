@@ -20,7 +20,7 @@ on:
         default: ""
         type: string
       dry_run:
-        description: Resolve the next version without changing Git or the registry.
+        description: Resolve the next version or a base-only catalog respin without changing Git or the registry.
         default: false
         type: boolean
     secrets:
