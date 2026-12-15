@@ -368,6 +368,16 @@ Pass `BUMP_TOKEN`, `REGISTRY_USER`, and `REGISTRY_PASSWORD` explicitly.
 `BUMP_TOKEN` must authenticate as `3scale-robot`; commits and pushes are unsigned
 and use HTTPS. The default `GITHUB_TOKEN` is not the robot identity.
 
+A consumer whose catalog image is built `FROM` a Red Hat product base
+(`registry.redhat.io/openshift4/ose-operator-registry`) also passes
+`REGISTRY_REDHAT_USER` and `REGISTRY_REDHAT_PASSWORD`: a read-only credential kept
+apart from the Quay push pair and from the clusters' own pull secret. Both logins are
+podman logins into the same auth file, so the catalog build sees the push credential
+for `quay.io` and the pull credential for `registry.redhat.io` at once. The secrets
+are declared optional so a consumer can change its pinned implementation and its
+catalog base in one pull request; one that needs them and omits them fails at the
+login step, before any release work.
+
 The shared repository must be **public** for public consumer repositories to call
 its reusable workflow. This repository does not need the consumers' secrets
 configured locally; secrets are passed by the caller for that job.
